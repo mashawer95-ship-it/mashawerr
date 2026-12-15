@@ -70,6 +70,64 @@ async function setCached(key, data, ttlSeconds) {
     }
 }
 
+// ── Distance helpers (nearest-first search) ─────────────────────────────────
+
+function haversineMeters(lat1, lng1, lat2, lng2) {
+    const toRad = (d) => (d * Math.PI) / 180;
+    const dLat = toRad(lat2 - lat1);
+    const dLng = toRad(lng2 - lng1);
+    const a =
+        Math.sin(dLat / 2) ** 2 +
+        Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+    return 2 * 6371000 * Math.asin(Math.sqrt(a));
+}
+
+/**
+ * Nearest first, unknown distance last. Stable: equal/unknown distances keep
+ * Google's relevance order (Array.prototype.sort is stable in Node ≥ 12).
+ */
+function sortNearestFirst(predictions) {
+    return predictions.sort((a, b) => {
+        const da = typeof a.distance_meters === 'number' ? a.distance_meters : Infinity;
+        const db = typeof b.distance_meters === 'number' ? b.distance_meters : Infinity;
+        return da - db;
+    });
+}
+
+function mapGooglePrediction(p) {
+    return {
+        description: p.description,
+        place_id: p.place_id,
+        distance_meters: typeof p.distance_meters === 'number' ? p.distance_meters : null,
+        structured_formatting: p.structured_formatting
+            ? {
+                  main_text: p.structured_formatting.main_text,
+                  secondary_text: p.structured_formatting.secondary_text,
+              }
+            : null,
+    };
+}
+
+// Bias radius for the normal request, and the "local" radius: if the biased
+// request returns nothing inside LOCAL_RADIUS_M (Google's 5 results can all be
+// big-city matches, e.g. Cairo/Sohag stations for a user in Girga), one extra
+// strictbounds request fetches the local matches. Only on a cache miss, so the
+// extra Google cost is bounded and amortised by the 1h cache.
+const BIAS_RADIUS_M = 30000;
+const LOCAL_RADIUS_M = 20000;
+
+async function googleAutocomplete(params) {
+    const response = await axios.get(
+        'https://maps.googleapis.com/maps/api/place/autocomplete/json',
+        { params, timeout: 4000 }
+    );
+    const status = response.data?.status;
+    if (status === 'OK') return (response.data.predictions || []).map(mapGooglePrediction);
+    if (status === 'ZERO_RESULTS') return [];
+    logger.warn(`[MapsProxy] Google autocomplete status: ${status}`);
+    return null;
+}
+
 // ── 1. Places Autocomplete ───────────────────────────────────────────────────
 // GET /api/maps/places-autocomplete?input=...&lat=...&lng=...&radius=...&language=...
 router.get('/places-autocomplete', mapsProxyLimiter, async (req, res) => {
@@ -80,15 +138,21 @@ router.get('/places-autocomplete', mapsProxyLimiter, async (req, res) => {
         }
 
         const language = (req.query.language || 'ar').trim();
-        const lat = parseFloat(req.query.lat);
-        const lng = parseFloat(req.query.lng);
-        const radius = parseInt(req.query.radius, 10) || 50000;
+        let lat = parseFloat(req.query.lat);
+        let lng = parseFloat(req.query.lng);
+        if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+            lat = NaN;
+            lng = NaN;
+        }
+        const hasLoc = !isNaN(lat);
+        const radius = Math.min(Math.max(parseInt(req.query.radius, 10) || BIAS_RADIUS_M, 1000), BIAS_RADIUS_M);
 
         const cacheHash = crypto
             .createHash('md5')
-            .update(`${input.toLowerCase()}_${language}_${!isNaN(lat) ? `${lat.toFixed(3)},${lng.toFixed(3)}` : ''}`)
+            .update(`${input.toLowerCase()}_${language}_${hasLoc ? `${lat.toFixed(3)},${lng.toFixed(3)}` : ''}`)
             .digest('hex');
-        const cacheKey = `maps:auto:${cacheHash}`;
+        // v2: results carry distance_meters and are sorted nearest-first
+        const cacheKey = `maps:auto:v2:${cacheHash}`;
 
         const cached = await getCached(cacheKey);
         if (cached) {
@@ -107,32 +171,32 @@ router.get('/places-autocomplete', mapsProxyLimiter, async (req, res) => {
                     language,
                     components: 'country:eg',
                 };
-                if (!isNaN(lat) && !isNaN(lng)) {
+                if (hasLoc) {
                     params.location = `${lat},${lng}`;
                     params.radius = String(radius);
+                    // origin → Google returns distance_meters per prediction
+                    params.origin = `${lat},${lng}`;
                 }
 
-                const response = await axios.get(
-                    'https://maps.googleapis.com/maps/api/place/autocomplete/json',
-                    { params, timeout: 4000 }
-                );
+                const broad = (await googleAutocomplete(params)) || [];
+                predictions = broad;
 
-                if (response.data && response.data.status === 'OK') {
-                    predictions = (response.data.predictions || []).map((p) => ({
-                        description: p.description,
-                        place_id: p.place_id,
-                        distance_meters: p.distance_meters || null,
-                        structured_formatting: p.structured_formatting
-                            ? {
-                                  main_text: p.structured_formatting.main_text,
-                                  secondary_text: p.structured_formatting.secondary_text,
-                              }
-                            : null,
-                    }));
-                } else if (response.data?.status === 'ZERO_RESULTS') {
-                    predictions = [];
-                } else {
-                    logger.warn(`[MapsProxy] Google autocomplete status: ${response.data?.status}`);
+                const hasLocalHit = broad.some(
+                    (p) => typeof p.distance_meters === 'number' && p.distance_meters <= LOCAL_RADIUS_M
+                );
+                if (hasLoc && !hasLocalHit && input.length >= 3) {
+                    try {
+                        const local =
+                            (await googleAutocomplete({
+                                ...params,
+                                radius: String(LOCAL_RADIUS_M),
+                                strictbounds: 'true',
+                            })) || [];
+                        const seen = new Set(local.map((p) => p.place_id));
+                        predictions = [...local, ...broad.filter((p) => !seen.has(p.place_id))];
+                    } catch (localErr) {
+                        logger.warn(`[MapsProxy] Google local autocomplete error: ${localErr.message}`);
+                    }
                 }
             } catch (googleErr) {
                 logger.warn(`[MapsProxy] Google autocomplete error: ${googleErr.message} — falling back to Nominatim`);
@@ -150,7 +214,7 @@ router.get('/places-autocomplete', mapsProxyLimiter, async (req, res) => {
                     'accept-language': language,
                     addressdetails: '1',
                 };
-                if (!isNaN(lat) && !isNaN(lng)) {
+                if (hasLoc) {
                     const delta = 0.5;
                     osmParams.viewbox = `${(lng - delta).toFixed(4)},${(lat + delta).toFixed(4)},${(lng + delta).toFixed(4)},${(lat - delta).toFixed(4)}`;
                     osmParams.bounded = '0';
@@ -174,7 +238,10 @@ router.get('/places-autocomplete', mapsProxyLimiter, async (req, res) => {
                         return {
                             description: displayName,
                             place_id: `osm_${itemLat.toFixed(6)}_${itemLon.toFixed(6)}_${item.place_id}`,
-                            distance_meters: null,
+                            distance_meters:
+                                hasLoc && (itemLat || itemLon)
+                                    ? Math.round(haversineMeters(lat, lng, itemLat, itemLon))
+                                    : null,
                             structured_formatting: {
                                 main_text: name,
                                 secondary_text: secondary,
@@ -186,6 +253,8 @@ router.get('/places-autocomplete', mapsProxyLimiter, async (req, res) => {
                 logger.warn(`[MapsProxy] Nominatim autocomplete error: ${osmErr.message}`);
             }
         }
+
+        if (hasLoc) sortNearestFirst(predictions);
 
         const resultPayload = { status: 'OK', predictions };
         await setCached(cacheKey, resultPayload, 3600); // 1 hour TTL
