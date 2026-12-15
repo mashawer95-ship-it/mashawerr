@@ -6,7 +6,7 @@ const {
     validateCalculatePrice,
 } = require('../middlewares/VehicleType');
 const { kdToFils, filsToKd, filsToArabicName } = require('../middlewares/Pricing');
-const { calculateRoute } = require('../services/googleRoutesService');
+const { calculateRouteCached } = require('../services/googleRoutesService');
 
 function normalizeEgpInput(value, defaultValue = 0) {
     if (value === undefined || value === null || value === '') return defaultValue;
@@ -262,94 +262,100 @@ const calculateVehiclePrices = asyncHandler(async (req, res) => {
     let legPolylines = [];
     let numberOfTasks = 1;
 
-    try {
-        if (tasks && tasks.length > 0) {
-            numberOfTasks = tasks.length;
-            
-            // Get individual distances and sum them for accurate pricing
-            const taskPromises = tasks.map(async (task) => {
-                if (task.fromLatitude && task.fromLongitude && task.toLatitude && task.toLongitude) {
-                    const tOrigin = { lat: task.fromLatitude, lng: task.fromLongitude };
-                    const tDest = { lat: task.toLatitude, lng: task.toLongitude };
-                    try {
-                        // Distance-only call for pricing accuracy — use cache where possible.
-                        // geohash precision=9 (≈2.4m) ensures each unique origin/dest
-                        // pair gets its own cache key, so cached results are always accurate.
-                        const tRoute = await calculateRoute(tOrigin, tDest, {});
-                        if (tRoute && tRoute.distanceMeters) {
-                            return tRoute.distanceMeters;
-                        }
-                    } catch (e) {
-                        console.error('Error calculating individual task route in calculateVehiclePrices:', e.message);
-                    }
-                }
-                return 0;
-            });
-            
-            const taskDistances = await Promise.all(taskPromises);
-            distance_meters = taskDistances.reduce((a, b) => a + b, 0);
+    // Why this shape (was: sequential calls, a failed task leg silently priced as 0 m,
+    // any Google hiccup → 400 → the client's price card showed an error and needed
+    // a manual retry):
+    //  • per-task distances and the display polyline run in PARALLEL;
+    //  • routes come from calculateRouteCached (Redis + in-flight coalescing + one
+    //    transient retry + hard timeout);
+    //  • a failed task leg is NEVER priced as 0 — we answer 503 (retryable) instead
+    //    of under-pricing;
+    //  • the polyline is display-only when tasks give the distance: its failure no
+    //    longer fails pricing.
+    const routeFailed = (err) => {
+        console.error('Error calculating route in calculateVehiclePrices:', err?.message || err);
+        if (/No route returned|Google Routes API 400/.test(String(err?.message || ''))) {
+            // Not transient: the points themselves can't be routed — retrying won't help.
+            return res.status(422).json({ message: 'تعذر حساب مسار بين هذه النقاط، يرجى تعديل المواقع', retryable: false });
+        }
+        res.set('Retry-After', '1');
+        return res.status(503).json({ message: 'Route service temporarily unavailable, please retry', retryable: true });
+    };
 
-            // Use 'locations' for the visual route polyline if provided, to avoid zigzag routes
-            if (locations && locations.length >= 2) {
-                const origin = locations[0];
-                const destination = locations[locations.length - 1];
-                const intermediates = locations.slice(1, -1);
-                
-                const routeData = await calculateRoute(origin, destination, { intermediates });
-                if (routeData) {
-                    durationSeconds = routeData.durationSeconds || 0;
-                    encodedPolyline = routeData.encodedPolyline || null;
-                    legPolylines = routeData.legPolylines || [];
-                }
-            } else {
-                // Fallback to building waypoints from tasks
-                const waypoints = [];
-                tasks.forEach((task) => {
-                    if (task.fromLatitude && task.fromLongitude) {
-                        const lastWp = waypoints[waypoints.length - 1];
-                        if (!lastWp || lastWp.lat !== task.fromLatitude || lastWp.lng !== task.fromLongitude) {
-                            waypoints.push({ lat: task.fromLatitude, lng: task.fromLongitude });
-                        }
-                    }
-                    if (task.toLatitude && task.toLongitude) {
-                        const lastWp = waypoints[waypoints.length - 1];
-                        if (!lastWp || lastWp.lat !== task.toLatitude || lastWp.lng !== task.toLongitude) {
-                            waypoints.push({ lat: task.toLatitude, lng: task.toLongitude });
-                        }
-                    }
-                });
-
-                if (waypoints.length >= 2) {
-                    const origin = waypoints[0];
-                    const destination = waypoints[waypoints.length - 1];
-                    const intermediates = waypoints.slice(1, -1);
-                    
-                    const routeData = await calculateRoute(origin, destination, { intermediates });
-                    if (routeData) {
-                        durationSeconds = routeData.durationSeconds || 0;
-                        encodedPolyline = routeData.encodedPolyline || null;
-                        legPolylines = routeData.legPolylines || [];
-                    }
+    const buildWaypointsFromTasks = () => {
+        const waypoints = [];
+        tasks.forEach((task) => {
+            if (task.fromLatitude && task.fromLongitude) {
+                const lastWp = waypoints[waypoints.length - 1];
+                if (!lastWp || lastWp.lat !== task.fromLatitude || lastWp.lng !== task.fromLongitude) {
+                    waypoints.push({ lat: task.fromLatitude, lng: task.fromLongitude });
                 }
             }
-        } else if (locations && locations.length >= 2) {
-            const origin = locations[0];
-            const destination = locations[locations.length - 1];
-            const intermediates = locations.slice(1, -1);
-            
-            const routeData = await calculateRoute(origin, destination, { intermediates });
+            if (task.toLatitude && task.toLongitude) {
+                const lastWp = waypoints[waypoints.length - 1];
+                if (!lastWp || lastWp.lat !== task.toLatitude || lastWp.lng !== task.toLongitude) {
+                    waypoints.push({ lat: task.toLatitude, lng: task.toLongitude });
+                }
+            }
+        });
+        return waypoints;
+    };
+
+    if (tasks && tasks.length > 0) {
+        numberOfTasks = tasks.length;
+
+        const taskPromise = Promise.all(tasks.map(async (task) => {
+            if (task.fromLatitude && task.fromLongitude && task.toLatitude && task.toLongitude) {
+                const tRoute = await calculateRouteCached(
+                    { lat: task.fromLatitude, lng: task.fromLongitude },
+                    { lat: task.toLatitude, lng: task.toLongitude },
+                    {}
+                );
+                return tRoute?.distanceMeters || 0;
+            }
+            return 0;
+        }));
+
+        // Use 'locations' for the visual route polyline if provided, to avoid zigzag routes
+        const pts = (locations && locations.length >= 2) ? locations : buildWaypointsFromTasks();
+        const polyPromise = pts.length >= 2
+            ? calculateRouteCached(pts[0], pts[pts.length - 1], { intermediates: pts.slice(1, -1) })
+                .catch((e) => {
+                    console.error('Display polyline failed in calculateVehiclePrices (pricing continues):', e.message);
+                    return null;
+                })
+            : Promise.resolve(null);
+
+        let taskDistances;
+        try {
+            [taskDistances] = await Promise.all([taskPromise, polyPromise]);
+        } catch (err) {
+            return routeFailed(err);
+        }
+        distance_meters = taskDistances.reduce((a, b) => a + b, 0);
+
+        const routeData = await polyPromise;
+        if (routeData) {
+            durationSeconds = routeData.durationSeconds || 0;
+            encodedPolyline = routeData.encodedPolyline || null;
+            legPolylines = routeData.legPolylines || [];
+        }
+    } else if (locations && locations.length >= 2) {
+        try {
+            const routeData = await calculateRouteCached(
+                locations[0], locations[locations.length - 1], { intermediates: locations.slice(1, -1) }
+            );
             if (routeData) {
                 distance_meters = routeData.distanceMeters || 0;
                 durationSeconds = routeData.durationSeconds || 0;
                 encodedPolyline = routeData.encodedPolyline || null;
                 legPolylines = routeData.legPolylines || [];
             }
-        } else {
-            return res.status(400).json({ message: 'At least two locations or one task are required' });
+        } catch (err) {
+            return routeFailed(err);
         }
-    } catch (err) {
-        console.error('Error calculating route in calculateVehiclePrices:', err);
-        return res.status(400).json({ message: 'Failed to calculate route from Google API' });
+    } else {
+        return res.status(400).json({ message: 'At least two locations or one task are required' });
     }
 
     // 2. Only calculate for active vehicle types (filtered by category if provided)

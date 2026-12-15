@@ -111,8 +111,12 @@ async function callGoogleRoutesAPI(params) {
 
     logger.info(`[GoogleRoutes] Invoking Google Routes API v2 (intermediates: ${params.intermediates?.length || 0}, optimizeOrder: ${shouldOptimizeOrder})`);
 
+    // Hard timeout: a hung Google call must never hold the HTTP request (and the
+    // client's spinner) open indefinitely.
+    const timeoutMs = Number(params.timeoutMs) > 0 ? Number(params.timeoutMs) : 10000;
     const response = await fetch(ROUTES_API_URL, {
         method: 'POST',
+        signal: AbortSignal.timeout(timeoutMs),
         headers: {
             'Content-Type':     'application/json',
             'X-Goog-Api-Key':   apiKey,
@@ -165,11 +169,80 @@ async function calculateRoute(origin, destination, options = {}) {
         avoidTolls: options.avoidTolls || false,
         avoidHighways: options.avoidHighways || false,
         language: options.language || 'ar',
+        timeoutMs: options.timeoutMs,
     };
     return await callGoogleRoutesAPI(params);
+}
+
+// ─── Cached route for PRICING (no heading/speed → result depends only on points) ──
+// The price card is opened, re-opened and retried many times for the same points;
+// each call used to hit Google (latency + cost). Cache the compact result in Redis
+// (falls back to memory) and coalesce concurrent identical requests in-process.
+const PRICING_ROUTE_TTL_SEC = Number(process.env.PRICING_ROUTE_CACHE_TTL_SEC) || 600;
+const _pricingInflight = new Map();
+
+function _pt(p) {
+    const lat = Number(p?.lat ?? p?.latitude);
+    const lng = Number(p?.lng ?? p?.longitude);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+    return `${lat.toFixed(5)},${lng.toFixed(5)}`; // ≈1m
+}
+
+function _isTransientRouteError(err) {
+    const m = String(err?.message || '');
+    return err?.name === 'TimeoutError' || err?.name === 'AbortError' ||
+        /Google Routes API (429|5\d\d)/.test(m) || /fetch failed|ECONNRESET|ETIMEDOUT|EAI_AGAIN/i.test(m);
+}
+
+async function calculateRouteCached(origin, destination, options = {}) {
+    const o = _pt(origin);
+    const d = _pt(destination);
+    const mids = (options.intermediates || []).map(_pt);
+    if (!o || !d || mids.some((x) => !x)) {
+        return calculateRoute(origin, destination, options);
+    }
+    const key = `pricing_route:v1:${o}|${mids.join(';')}|${d}|${options.optimizeWaypointOrder === false ? 0 : 1}`;
+
+    const { redisGet, redisSet } = require('../config/redis');
+    try {
+        const cached = await redisGet(key);
+        if (cached && typeof cached === 'object' && Number.isFinite(cached.distanceMeters)) {
+            return cached;
+        }
+    } catch (_) { /* cache miss */ }
+
+    if (_pricingInflight.has(key)) return _pricingInflight.get(key);
+
+    const p = (async () => {
+        let full;
+        try {
+            full = await calculateRoute(origin, destination, { ...options, timeoutMs: 8000 });
+        } catch (err) {
+            if (!_isTransientRouteError(err)) throw err;
+            await new Promise((r) => setTimeout(r, 250 + Math.floor(Math.random() * 250)));
+            full = await calculateRoute(origin, destination, { ...options, timeoutMs: 8000 });
+        }
+        const compact = {
+            distanceMeters: full.distanceMeters || 0,
+            durationSeconds: full.durationSeconds || 0,
+            encodedPolyline: full.encodedPolyline || null,
+            legPolylines: full.legPolylines || [],
+        };
+        if (compact.distanceMeters > 0) {
+            redisSet(key, compact, PRICING_ROUTE_TTL_SEC).catch(() => {});
+        }
+        return compact;
+    })();
+    _pricingInflight.set(key, p);
+    try {
+        return await p;
+    } finally {
+        _pricingInflight.delete(key);
+    }
 }
 
 module.exports = {
     callGoogleRoutesAPI,
     calculateRoute,
+    calculateRouteCached,
 };
