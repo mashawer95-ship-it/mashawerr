@@ -604,6 +604,38 @@ async function payOrderFromWallet({ checkoutSessionId, userId, requestId }) {
  * @param {string} params.paymentId   - Payment._id
  * @param {string} params.requestId
  */
+/**
+ * Credit a wallet ONCE per (refId, type='credit') in a single atomic update:
+ * the balance $inc and the embedded-transaction $push happen together, guarded
+ * by "no credit with this refId yet". Replaces read-check → $inc → separate
+ * save(), where two concurrent recoveries (or a crash between $inc and save)
+ * could credit the same refund twice.
+ * @returns {Promise<{ wallet: object|null, applied: boolean }>}
+ */
+async function _creditOnceAtomic({ walletId, amountFils, refId, description, alsoGuardRefIds = [] }) {
+    const ref = String(refId);
+    const guardRefs = [ref, ...alsoGuardRefIds.filter((r) => r != null).map(String)];
+    const updated = await Wallet.findOneAndUpdate(
+        { _id: walletId, transactions: { $not: { $elemMatch: { type: 'credit', refId: { $in: guardRefs } } } } },
+        {
+            $inc:  { balanceFils: amountFils },
+            $push: { transactions: { type: 'credit', amountFils, description, refId: ref, performedBy: 'system', createdAt: new Date() } },
+        },
+        { new: true }
+    );
+    if (updated) {
+        // Best-effort: stamp balanceAfterFils on the element we just pushed.
+        Wallet.updateOne(
+            { _id: walletId },
+            { $set: { 'transactions.$[t].balanceAfterFils': updated.balanceFils } },
+            { arrayFilters: [{ 't.type': 'credit', 't.refId': ref, 't.balanceAfterFils': { $exists: false } }] }
+        ).catch(() => {});
+        return { wallet: updated, applied: true };
+    }
+    const current = await Wallet.findById(walletId);
+    return { wallet: current, applied: false };
+}
+
 async function refundToWallet({ orderId, amountFils, userId, paymentId, requestId, reference: customReference }) {
     if (!isValidFils(amountFils)) {
         throw new Error(`[WalletPaymentService] Invalid refund amount: ${amountFils}`);
@@ -625,34 +657,21 @@ async function refundToWallet({ orderId, amountFils, userId, paymentId, requestI
             // Deterministic crash recovery for PENDING refund ledger:
             // Check if wallet balance was already credited
             const wallet = await getOrCreateWallet(userId);
-            const alreadyCredited = wallet.transactions && wallet.transactions.some(
-                t => t.type === 'credit' && String(t.refId) === String(orderId)
-            );
-
-            if (!alreadyCredited) {
-                const updated = await Wallet.findOneAndUpdate(
-                    { _id: wallet._id },
-                    { $inc: { balanceFils: amountFils } },
-                    { new: true }
-                );
-                if (updated) {
-                    updated.transactions = updated.transactions || [];
-                    updated.transactions.push({
-                        type:             'credit',
-                        amountFils,
-                        balanceAfterFils: updated.balanceFils,
-                        description:      'استرداد قيمة الطلب الملغي',
-                        refId:            String(orderId),
-                        performedBy:      'system',
-                    });
-                    await updated.save().catch(() => {});
-                }
-            }
+            const { wallet: after, applied } = await _creditOnceAtomic({
+                walletId:    wallet._id,
+                amountFils,
+                refId:       reference,
+                // legacy entries (before this fix) stored refId = orderId
+                alsoGuardRefIds: orderId != null ? [orderId] : [],
+                description: 'استرداد قيمة الطلب الملغي',
+            });
+            const alreadyCredited = !applied;
+            const afterBal = after ? after.balanceFils : wallet.balanceFils;
 
             await WalletLedger.findByIdAndUpdate(existing._id, {
                 status: 'COMPLETED',
-                balanceBeforeFils: wallet.balanceFils,
-                balanceAfterFils:  wallet.balanceFils + (alreadyCredited ? 0 : amountFils),
+                balanceBeforeFils: applied ? afterBal - amountFils : afterBal,
+                balanceAfterFils:  afterBal,
             }).catch(() => {});
 
             logger.info('[WalletPaymentService] Recovered PENDING wallet refund ledger', {
@@ -698,12 +717,15 @@ async function refundToWallet({ orderId, amountFils, userId, paymentId, requestI
         throw err;
     }
 
-    // ── Step 2: Atomic wallet balance credit ────────────────────────────────
-    const updatedWallet = await Wallet.findOneAndUpdate(
-        { _id: wallet._id },
-        { $inc: { balanceFils: amountFils } },
-        { new: true }
-    );
+    // ── Step 2: Atomic wallet balance credit (+ embedded tx in the same write) ─
+    const { wallet: updatedWallet, applied } = await _creditOnceAtomic({
+        walletId:    wallet._id,
+        amountFils,
+        // unique per refund intent (the ledger reference) — an order may legitimately
+        // receive more than one refund (one per payment).
+        refId:       reference,
+        description: 'استرداد قيمة الطلب الملغي',
+    });
 
     if (!updatedWallet) {
         logger.error('[WalletPaymentService] Wallet disappeared during refund', {
@@ -714,7 +736,7 @@ async function refundToWallet({ orderId, amountFils, userId, paymentId, requestI
     }
 
     const balanceAfter  = updatedWallet.balanceFils;
-    const balanceBefore = balanceAfter - amountFils;
+    const balanceBefore = applied ? balanceAfter - amountFils : balanceAfter;
 
     // ── Step 3: Complete ledger entry with verified balances ────────────────
     await WalletLedger.findByIdAndUpdate(ledgerEntry._id, {
@@ -723,17 +745,7 @@ async function refundToWallet({ orderId, amountFils, userId, paymentId, requestI
         balanceAfterFils:  balanceAfter,
     }).catch(() => {});
 
-    // Embed in existing wallet transactions
-    updatedWallet.transactions = updatedWallet.transactions || [];
-    updatedWallet.transactions.push({
-        type:             'credit',
-        amountFils,
-        balanceAfterFils: balanceAfter,
-        description:      `استرداد قيمة الطلب الملغي`,
-        refId:            String(orderId),
-        performedBy:      'system',
-    });
-    await updatedWallet.save().catch(() => {});
+    // (embedded wallet transaction was pushed atomically with the credit above)
 
     if (paymentId) {
         await _recordPaymentEvent({
