@@ -4,6 +4,14 @@ const { Order } = require('../middlewares/Order');
 const { User } = require('../middlewares/User');
 const { redisGet, redisSet, redisDel } = require('../config/redis');
 
+// ─── Pending-rating negative cache ──────────────────────────────────────────
+// GET /ratings/pending is a *recovery* path (new device / reinstall / cleared
+// data). Most users have nothing pending, and each miss costs 2–4 queries.
+// Cache "nothing pending" briefly; any rate/skip by the user invalidates it.
+const PENDING_NONE_TTL_SEC = 300;
+const pendingNoneKey = (userId) => `rating_pending_none:${userId}`;
+const invalidatePendingNone = (userId) => redisDel(pendingNoneKey(userId)).catch(() => {});
+
 const { sanitizeErrorResponse } = require('../middlewares/objectAuthorization');
 
 // ─── Helper ───────────────────────────────────────────────────────────────────
@@ -218,6 +226,7 @@ const submitUserRating = asyncHandler(async (req, res) => {
     // تنظيف أي تخطي مسجل مسبقاً لهذا الأوردر إن وجد
     RatingSkip.deleteOne({ userId: finalRaterId, orderId: normalizedOrderId }).catch(() => {});
     redisDel(`rating_skip:${finalRaterId}:${normalizedOrderId}`).catch(() => {});
+    invalidatePendingNone(finalRaterId);
 
     const stats = await calcUserStats(finalRateeId);
 
@@ -384,6 +393,16 @@ const getPendingRating = asyncHandler(async (req, res) => {
 
     const COMPLETED_STATUSES = ['completed', 'delivered', 'تم التسليم', 'مكتمل', '3', 'ended', 'done'];
 
+    // ⚡ Fast path: recently confirmed "nothing pending" for this user.
+    const cachedNone = await redisGet(pendingNoneKey(userId)).catch(() => null);
+    if (cachedNone) {
+        return res.status(200).json({ hasPending: false });
+    }
+    const respondNone = () => {
+        redisSet(pendingNoneKey(userId), '1', PENDING_NONE_TTL_SEC).catch(() => {});
+        return res.status(200).json({ hasPending: false });
+    };
+
     let order = null;
     if (isRep) {
         order = await Order.findOne({
@@ -394,7 +413,10 @@ const getPendingRating = asyncHandler(async (req, res) => {
                 { userId: { $exists: true, $ne: null } },
             ],
         })
-        .sort({ updatedAt: -1, createdAt: -1 })
+        // createdAt (not updatedAt) so Mongo can walk the existing
+        // {representativeId|clientId, status?, createdAt} indexes instead of an
+        // in-memory sort over all of the user's completed orders.
+        .sort({ createdAt: -1, _id: -1 })
         .select('orderId clientId userId status createdAt updatedAt')
         .lean();
     } else {
@@ -406,13 +428,16 @@ const getPendingRating = asyncHandler(async (req, res) => {
             status: { $in: COMPLETED_STATUSES },
             representativeId: { $exists: true, $ne: null },
         })
-        .sort({ updatedAt: -1, createdAt: -1 })
+        // createdAt (not updatedAt) so Mongo can walk the existing
+        // {representativeId|clientId, status?, createdAt} indexes instead of an
+        // in-memory sort over all of the user's completed orders.
+        .sort({ createdAt: -1, _id: -1 })
         .select('orderId representativeId status createdAt updatedAt')
         .lean();
     }
 
     if (!order) {
-        return res.status(200).json({ hasPending: false });
+        return respondNone();
     }
 
     const normalizedOrderId = order.orderId || order._id.toString();
@@ -423,13 +448,13 @@ const getPendingRating = asyncHandler(async (req, res) => {
         raterId: userId,
     });
     if (alreadyRated) {
-        return res.status(200).json({ hasPending: false });
+        return respondNone();
     }
 
     // 2. فحص هل قام المستخدم بالضغط على تخطي لهذا الأوردر
     const redisSkip = await redisGet(`rating_skip:${userId}:${normalizedOrderId}`).catch(() => null);
     if (redisSkip) {
-        return res.status(200).json({ hasPending: false });
+        return respondNone();
     }
 
     const dbSkip = await RatingSkip.exists({
@@ -438,7 +463,7 @@ const getPendingRating = asyncHandler(async (req, res) => {
     });
     if (dbSkip) {
         await redisSet(`rating_skip:${userId}:${normalizedOrderId}`, '1', 86400 * 30).catch(() => {});
-        return res.status(200).json({ hasPending: false });
+        return respondNone();
     }
 
     // 3. جلب بيانات الطرف الآخر المراد تقييمه
@@ -454,7 +479,7 @@ const getPendingRating = asyncHandler(async (req, res) => {
     }
 
     if (!rateeId) {
-        return res.status(200).json({ hasPending: false });
+        return respondNone();
     }
 
     const rateeUser = await User.findById(rateeId)
@@ -496,6 +521,25 @@ const skipOrderRating = asyncHandler(async (req, res) => {
     const orderIdNum = parseInt(rawOrderId, 10);
     const normalizedOrderId = (!isNaN(orderIdNum) && orderIdNum > 0) ? orderIdNum : rawOrderId;
 
+    // SECURITY/data hygiene: only a participant of the order may record a skip
+    // (prevents arbitrary orderIds filling RatingSkip). Indexed lookup, 3 fields.
+    const mongoose = require('mongoose');
+    const idConds = [];
+    if (!isNaN(orderIdNum) && orderIdNum > 0) idConds.push({ orderId: orderIdNum });
+    if (mongoose.isValidObjectId(String(rawOrderId))) idConds.push({ _id: rawOrderId });
+    if (idConds.length) {
+        const ord = await Order.findOne({ $or: idConds })
+            .select('clientId userId representativeId')
+            .lean();
+        if (ord) {
+            const isParticipant = [ord.clientId, ord.userId, ord.representativeId]
+                .some((v) => v && v.toString() === userId);
+            if (!isParticipant && !req.user?.isAdmin) {
+                return res.status(403).json({ message: 'You are not a participant in this order' });
+            }
+        }
+    }
+
     await RatingSkip.findOneAndUpdate(
         { userId, orderId: normalizedOrderId },
         { userId, orderId: normalizedOrderId, skippedAt: new Date() },
@@ -503,6 +547,7 @@ const skipOrderRating = asyncHandler(async (req, res) => {
     );
 
     await redisSet(`rating_skip:${userId}:${normalizedOrderId}`, '1', 86400 * 30).catch(() => {});
+    invalidatePendingNone(userId);
 
     return res.status(200).json({
         success: true,

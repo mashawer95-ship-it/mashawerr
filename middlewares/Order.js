@@ -299,6 +299,30 @@ OrderSchema.pre('save', async function () {
     }
 });
 
+// ─── Rating recovery cache invalidation ──────────────────────────────────────
+// GET /ratings/pending caches "nothing pending" per user for a few minutes.
+// When an order reaches a completed status (from ANY code path: tasks, PoD,
+// event bus, termination…), drop that cache for its participants so the rating
+// prompt can be recovered immediately on another device. Fire-and-forget.
+const _RATING_COMPLETED_STATUSES = new Set(['completed', 'delivered', 'تم التسليم', 'مكتمل', '3', 'ended', 'done']);
+function _invalidateRatingPendingCache(doc, status) {
+    try {
+        if (!doc || !_RATING_COMPLETED_STATUSES.has(String(status || '').toLowerCase())) return;
+        const { redisDel } = require('../config/redis');
+        [doc.clientId, doc.userId, doc.representativeId]
+            .filter(Boolean)
+            .forEach((id) => redisDel(`rating_pending_none:${id}`).catch(() => {}));
+    } catch (_) { /* never break a write because of cache hygiene */ }
+}
+OrderSchema.post('save', function (doc) {
+    _invalidateRatingPendingCache(doc, doc?.status);
+});
+OrderSchema.post('findOneAndUpdate', function (doc) {
+    const upd = this.getUpdate() || {};
+    const newStatus = upd.$set?.status ?? upd.status ?? doc?.status;
+    _invalidateRatingPendingCache(doc, newStatus);
+});
+
 const Order = mongoose.model('Order', OrderSchema, 'orders');
 
 /** One-time migration: assign unified global orderId (1, 2, 3...) to all existing Order documents in 'orders' */
