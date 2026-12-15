@@ -115,6 +115,12 @@ const updateDriverLocation = asyncHandler(async (req, res) => {
 
     const destination = req.body.destination || (req.body.destinationLat != null && req.body.destinationLng != null ? { lat: Number(req.body.destinationLat), lng: Number(req.body.destinationLng) } : null);
 
+    // Reroute (Google Routes) only for the order's assigned rep.
+    const { isCallerAssignedToTrip } = require('../utils/tripAssignmentGuard');
+    if (!(await isCallerAssignedToTrip(driverId, tripId))) {
+        return res.status(200).json({ success: true, message: 'Location updated', data: { rerouted: false, reason: 'not_assigned' } });
+    }
+
     const result = await processLocationUpdate(tripId, driverId, location, heading, io, {
         forceReroute: forceReroute === true || forceReroute === 'true',
         destination,

@@ -231,6 +231,13 @@ async function processLocationUpdate(socket, nsp, payload) {
     const primaryTripId = idInfo.rawId || String(tripId).trim();
     const allTripIds = idInfo.allIds.length > 0 ? idInfo.allIds : [primaryTripId];
 
+    // ── Step 4a: Only the order's assigned rep may move its marker ────────────
+    // (after the throttle → at most one cached check per broadcast window)
+    const { isCallerAssignedToTrip } = require('../utils/tripAssignmentGuard');
+    if (!(await isCallerAssignedToTrip(driverId, tripId, idInfo))) {
+        return { broadcasted: false, reason: 'not_assigned' };
+    }
+
     // ── Step 4b: Terminated-trip guard (order cancelled) ──────────────────────
     // Runs after the throttle so it costs at most one Redis GET per broadcast window.
     const { isTripTerminated } = require('../utils/orderTermination');
@@ -428,6 +435,15 @@ async function driverJoinTrip(socket, tripId) {
  */
 async function driverEndTrip(socket, nsp, tripId) {
     const driverId = socket.user.id;
+
+    // Only the assigned rep may end an order's live trip (a rep leaving an order
+    // that was reassigned must not cut off the new rep's tracking).
+    const { isCallerAssignedToTrip } = require('../utils/tripAssignmentGuard');
+    if (!(await isCallerAssignedToTrip(driverId, tripId))) {
+        socket.leave(tripRoom(tripId));
+        logger.warn(`[Tracking] endTrip ignored: ${driverId} is not assigned to ${tripId}`);
+        return;
+    }
 
     // Notify all customers in the trip room
     nsp.to(tripRoom(tripId)).emit('tripEnded', {

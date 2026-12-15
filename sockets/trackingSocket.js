@@ -184,7 +184,10 @@ function registerTrackingSocket(io) {
                 const result = await processLocationUpdate(socket, nsp, normalizedPayload);
 
                 // If client requested forceReroute or reported off-route, recalculate route immediately
-                if (normalizedPayload.forceReroute === true || normalizedPayload.isOffRoute === true) {
+                // (never for a caller that isn't the order's assigned rep — Google cost)
+                if ((normalizedPayload.forceReroute === true || normalizedPayload.isOffRoute === true) &&
+                    result?.reason !== 'not_assigned' &&
+                    (await require('../utils/tripAssignmentGuard').isCallerAssignedToTrip(user.id, normalizedPayload.tripId))) {
                     try {
                         const destination = normalizedPayload.destination || (normalizedPayload.destinationLat != null && normalizedPayload.destinationLng != null ? { lat: Number(normalizedPayload.destinationLat), lng: Number(normalizedPayload.destinationLng) } : null);
                         const { processLocationUpdate: tripReroute } = require('../services/tripService');
@@ -231,6 +234,11 @@ function registerTrackingSocket(io) {
                 return;
             }
             try {
+                const { isCallerAssignedToTrip } = require('../utils/tripAssignmentGuard');
+                if (!(await isCallerAssignedToTrip(user.id, payload.tripId))) {
+                    socket.emit('rerouteResult', { success: false, error: 'not_assigned' });
+                    return;
+                }
                 const destination = payload.destination || (payload.destinationLat != null && payload.destinationLng != null ? { lat: Number(payload.destinationLat), lng: Number(payload.destinationLng) } : null);
                 const { processLocationUpdate: tripReroute } = require('../services/tripService');
                 const result = await tripReroute(
