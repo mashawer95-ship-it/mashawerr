@@ -209,6 +209,15 @@ const CheckoutSessionSchema = new mongoose.Schema(
             default: null,
         },
 
+        /**
+         * Finalize lock: set atomically by the ONE webhook/redirect worker that
+         * creates the final Order. Stale after 2 min (crash recovery).
+         */
+        finalizeLockAt: {
+            type: Date,
+            default: null,
+        },
+
         /** Numeric orderId of the created Order (for display) */
         finalOrderNumericId: {
             type: Number,

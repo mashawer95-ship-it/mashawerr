@@ -736,11 +736,41 @@ async function _processCheckoutSessionPayment({ payment, transaction, transactio
     }
 
     try {
-        const session = await CheckoutSession.findById(payment.checkoutSessionId);
+        // ── Atomic finalize lock ─────────────────────────────────────────────
+        // Losers of the PENDING→PAID lock see "PAID without orderId" while the
+        // winner is still creating the Order and used to treat that as crash
+        // recovery → every concurrent webhook/redirect created its own Order
+        // (10 concurrent webhooks → 10 orders for one payment). Exactly one
+        // worker may finalize; the lock goes stale after 2 min so a crashed
+        // worker can still be recovered by a later retry.
+        const staleBefore = new Date(Date.now() - 2 * 60 * 1000);
+        const session = await CheckoutSession.findOneAndUpdate(
+            {
+                _id: payment.checkoutSessionId,
+                finalOrderId: null,
+                status: { $ne: 'COMPLETED' },
+                $or: [
+                    { finalizeLockAt: null },
+                    { finalizeLockAt: { $exists: false } },
+                    { finalizeLockAt: { $lt: staleBefore } },
+                ],
+            },
+            { $set: { finalizeLockAt: new Date() } },
+            { new: true }
+        );
         if (!session) {
-            logger.error('[PaymentService] CheckoutSession not found during webhook completion', {
-                requestId, checkoutSessionId: payment.checkoutSessionId,
-            });
+            const existing = await CheckoutSession.findById(payment.checkoutSessionId)
+                .select('status finalOrderId finalizeLockAt').lean();
+            if (!existing) {
+                logger.error('[PaymentService] CheckoutSession not found during webhook completion', {
+                    requestId, checkoutSessionId: payment.checkoutSessionId,
+                });
+            } else {
+                logger.info('[PaymentService] CheckoutSession already completed or being finalized by another worker (idempotent)', {
+                    requestId, checkoutSessionId: payment.checkoutSessionId,
+                    status: existing.status, finalOrderId: existing.finalOrderId,
+                });
+            }
             return;
         }
 
