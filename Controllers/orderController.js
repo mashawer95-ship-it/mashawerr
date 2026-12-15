@@ -22,7 +22,7 @@ const {
 
 const { buildUrl } = require('../config/urlBuilder');
 const { notifyClient } = require('../services/notifyClient');
-const { calculateRoute } = require('../services/googleRoutesService');
+const { calculateRoute, calculateRouteCached } = require('../services/googleRoutesService');
 const { getOrCreatePricing, kdToFils } = require('../middlewares/Pricing');
 const { redisGet, redisSet, redisDel } = require('../config/redis');
 const {
@@ -1250,33 +1250,44 @@ const createOrder = asyncHandler(async (req, res) => {
 
         const startTime = Date.now();
         try {
-            // First: Calculate full route for the map display
-            const routeData = await calculateRoute(origin, destination, {
-                forceRefresh: true,
-                signal: abortController.signal,
-                intermediates
-            });
-
-            // Second: Calculate individual task distances for accurate pricing
-            let totalTasksDistance = 0;
+            // Pricing distances use the SAME cached per-task routes as the price card
+            // (/vehicle-types/calculate-price), so the charged price matches what the
+            // customer just saw; the map route and the task legs run in parallel.
             const taskPromises = tasks.map(async (task) => {
                 if (task.fromLatitude && task.fromLongitude && task.toLatitude && task.toLongitude) {
                     const tOrigin = { lat: task.fromLatitude, lng: task.fromLongitude };
                     const tDest = { lat: task.toLatitude, lng: task.toLongitude };
                     try {
-                        const tRoute = await calculateRoute(tOrigin, tDest, { forceRefresh: true });
+                        const tRoute = await calculateRouteCached(tOrigin, tDest, {});
                         if (tRoute && tRoute.distanceMeters) {
                             return tRoute.distanceMeters;
                         }
                     } catch (e) {
                         logger.error(`[OrderController] Individual task route failed: ${e.message}`);
                     }
+                    return null; // failed leg — never priced as 0
                 }
                 return 0;
             });
 
-            const taskDistances = await Promise.all(taskPromises);
-            totalTasksDistance = taskDistances.reduce((a, b) => a + b, 0);
+            const [routeData, taskDistances] = await Promise.all([
+                calculateRoute(origin, destination, {
+                    forceRefresh: true,
+                    signal: abortController.signal,
+                    intermediates
+                }).catch((e) => {
+                    logger.error(`[OrderController] Full route failed: ${e.message}`);
+                    return null;
+                }),
+                Promise.all(taskPromises),
+            ]);
+            const anyTaskLegFailed = taskDistances.some((d) => d === null);
+            const totalTasksDistance = anyTaskLegFailed
+                ? 0
+                : taskDistances.reduce((a, b) => a + (b || 0), 0);
+            // Authoritative server distance even if the display route failed —
+            // previously that case fell back to the CLIENT-supplied distance.
+            if (totalTasksDistance > 0) distanceMeters = totalTasksDistance;
 
             clearTimeout(timeoutId);
             const googleTime = Date.now() - startTime;
