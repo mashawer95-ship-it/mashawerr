@@ -242,6 +242,25 @@ function dispatchWalletNotification({ userId, type, amountFils, balanceAfterFils
 }
 
 // ─── Helper: Credit (add) balance ────────────────────────────────────────────
+// ─── Atomic idempotency guard ─────────────────────────────────────────────────
+// The refId check used to be read-then-write (load wallet → look for refId →
+// $inc). Two concurrent calls with the same refId (double tap, client retry,
+// webhook replay, two server instances) both passed and the money moved twice.
+// Putting the condition INSIDE the findOneAndUpdate filter makes MongoDB evaluate
+// it and apply the $inc/$push as one atomic document update.
+function _refIdGuard(refId, type) {
+    return refId
+        ? { transactions: { $not: { $elemMatch: { refId: String(refId), type } } } }
+        : {};
+}
+async function _alreadyApplied(walletId, refId, type) {
+    if (!refId) return null;
+    return Wallet.findOne({
+        _id: walletId,
+        transactions: { $elemMatch: { refId: String(refId), type } },
+    });
+}
+
 async function creditWallet({ userId, amountFils, type = 'credit', description = '', refId = null, performedBy = 'system' }) {
     if (!amountFils || amountFils <= 0) throw new Error('amountFils must be positive');
     amountFils = Math.round(Number(amountFils));
@@ -253,7 +272,7 @@ async function creditWallet({ userId, amountFils, type = 'credit', description =
     }
 
     const updated = await Wallet.findOneAndUpdate(
-        { _id: wallet._id },
+        { _id: wallet._id, ..._refIdGuard(refId, type) },
         {
             $inc: { balanceFils: amountFils },
             $push: {
@@ -271,6 +290,8 @@ async function creditWallet({ userId, amountFils, type = 'credit', description =
     );
 
     if (!updated) {
+        const existing = await _alreadyApplied(wallet._id, refId, type);
+        if (existing) return existing; // concurrent duplicate — already credited once
         throw new Error(`Wallet not found for user ${userId}`);
     }
 
@@ -328,6 +349,7 @@ async function debitWallet({ userId, amountFils, description = '', refId = null,
         {
             _id: wallet._id,
             balanceFils: { $gte: amountFils },
+            ..._refIdGuard(refId, 'debit'),
         },
         {
             $inc: { balanceFils: -amountFils },
@@ -346,6 +368,8 @@ async function debitWallet({ userId, amountFils, description = '', refId = null,
     );
 
     if (!updated) {
+        const existing = await _alreadyApplied(wallet._id, refId, 'debit');
+        if (existing) return existing; // concurrent duplicate — already debited once
         const currentWallet = await Wallet.findById(wallet._id).lean();
         const avail = currentWallet?.balanceFils ?? 0;
         throw new Error(`Insufficient balance. Available: ${avail} fils, Requested: ${amountFils} fils`);
@@ -402,7 +426,7 @@ async function debitWalletAllowNegative({ userId, amountFils, type = 'debit', de
     const minAllowedFils = await getMinWalletBalanceFils();
     const requiredMinBalance = minAllowedFils + amountFils;
 
-    const query = { _id: wallet._id };
+    const query = { _id: wallet._id, ..._refIdGuard(refId, type) };
     // لا يتم حظر رسوم الإلغاء ورسوم التأخير إطلاقاً، وتُحسم دائماً لتسجيل الغرامات وتراكم المديونية بدقة
     const isPenaltyOrFee = type === 'cancellation_fee' || type === 'delay_fee';
     if (enforceLimit && !isPenaltyOrFee) {
@@ -428,6 +452,8 @@ async function debitWalletAllowNegative({ userId, amountFils, type = 'debit', de
     );
 
     if (!updated) {
+        const existing = await _alreadyApplied(wallet._id, refId, type);
+        if (existing) return existing; // concurrent duplicate — already debited once
         const currentWallet = await Wallet.findById(wallet._id).lean();
         const limitKd = (Math.abs(minAllowedFils) / 1000).toFixed(2);
         const currentBalanceKd = ((currentWallet?.balanceFils ?? 0) / 1000).toFixed(2);
@@ -637,25 +663,64 @@ async function deductCompanyCommissionOnAccept({ order, repId, isBusiness = fals
         };
     }
 
-    wallet.balanceFils = potentialBalance;
     const orderNum = order.orderId || order._id || '';
     const vehicleName = order.vehicleTypeName || order.vehicleName || '';
     const vehicleLabel = vehicleName ? ` (${vehicleName})` : '';
     const transDesc = `خصم نسبة الشركة (${companyPct}%)${vehicleLabel} عند قبول الطلب #${orderNum}`;
-    wallet.transactions.push({
-        type: 'company_commission',
-        amountFils: companyFeeFils,
-        balanceAfterFils: wallet.balanceFils,
-        description: transDesc,
-        refId: String(orderNum),
-        performedBy: 'system',
-    });
-    await wallet.save();
+
+    let balanceAfterFils;
+    if (mongoose.connection.readyState === 1 && wallet._id && !walletOverride) {
+        // ATOMIC: balance check + debit + transaction in ONE update. The old
+        // read → modify → wallet.save() overwrote balanceFils with a stale value,
+        // silently losing any concurrent top-up / reward / fee on the same wallet.
+        const updated = await Wallet.findOneAndUpdate(
+            { _id: wallet._id, balanceFils: { $gte: minAllowedFils + companyFeeFils } },
+            {
+                $inc: { balanceFils: -companyFeeFils },
+                $push: {
+                    transactions: {
+                        type: 'company_commission',
+                        amountFils: companyFeeFils,
+                        description: transDesc,
+                        refId: String(orderNum),
+                        performedBy: 'system',
+                        createdAt: new Date(),
+                    },
+                },
+            },
+            { new: true, projection: { balanceFils: 1 } }
+        );
+        if (!updated) {
+            const feeKd = (companyFeeFils / 1000).toFixed(2);
+            return {
+                allowed: false,
+                message: `برجاء شحن المحفظة لقبول الطلب، سيتم تجاوز الحد المسموح به للمديونية (${limitKd} ج.م) بخصم عمولة الطلب (${feeKd} ج.م)`,
+                code: 'INSUFFICIENT_WALLET_BALANCE',
+                requiredFils: companyFeeFils,
+                currentBalanceFils: wallet.balanceFils,
+                minBalanceFils: minAllowedFils,
+            };
+        }
+        balanceAfterFils = updated.balanceFils;
+    } else {
+        // In-memory path (no DB connection / injected wallet — unit tests).
+        wallet.balanceFils = potentialBalance;
+        wallet.transactions.push({
+            type: 'company_commission',
+            amountFils: companyFeeFils,
+            balanceAfterFils: wallet.balanceFils,
+            description: transDesc,
+            refId: String(orderNum),
+            performedBy: 'system',
+        });
+        await wallet.save();
+        balanceAfterFils = wallet.balanceFils;
+    }
     dispatchWalletNotification({
         userId: repId,
         type: 'company_commission',
         amountFils: companyFeeFils,
-        balanceAfterFils: wallet.balanceFils,
+        balanceAfterFils,
         description: transDesc,
         refId: String(orderNum),
     });
@@ -691,25 +756,70 @@ async function refundCompanyCommissionOnCancelOrRelease({ order, reason = '', re
     const repId = repIdOverride || order.representativeId;
     if (!repId) return { refunded: false };
 
+    const OrderModelForClaim = mongoose.models.Order;
+    const canClaimAtomically = mongoose.connection.readyState === 1 && order._id && OrderModelForClaim;
+    let claimed = false;
     try {
+        // ATOMIC CLAIM on the order: exactly one caller flips
+        // companyCommissionDeducted true → false and is allowed to refund.
+        // Release, client cancel, review, delay and PoD paths can all call this
+        // concurrently for the same order; before, each one could refund again.
+        if (canClaimAtomically) {
+            const prev = await OrderModelForClaim.findOneAndUpdate(
+                { _id: order._id, companyCommissionDeducted: true },
+                { $set: { companyCommissionDeducted: false } },
+                { new: false, projection: { companyCommissionFils: 1 } }
+            ).lean();
+            if (!prev) {
+                order.companyCommissionDeducted = false;
+                return { refunded: false };
+            }
+            claimed = true;
+            if (prev.companyCommissionFils > 0) order.companyCommissionFils = prev.companyCommissionFils;
+        }
+
         const wallet = await getOrCreateWallet(repId);
-        wallet.balanceFils += order.companyCommissionFils;
         const orderNum = order.orderId || order._id || '';
         const transDesc = reason || `استرجاع عمولة الشركة بعد إلغاء/إفلات الطلب #${orderNum}`;
-        wallet.transactions.push({
-            type: 'company_commission_refund',
-            amountFils: order.companyCommissionFils,
-            balanceAfterFils: wallet.balanceFils,
-            description: transDesc,
-            refId: String(orderNum),
-            performedBy: 'system',
-        });
-        await wallet.save();
+        let balanceAfterFils;
+        if (canClaimAtomically && wallet._id) {
+            const updated = await Wallet.findOneAndUpdate(
+                { _id: wallet._id },
+                {
+                    $inc: { balanceFils: order.companyCommissionFils },
+                    $push: {
+                        transactions: {
+                            type: 'company_commission_refund',
+                            amountFils: order.companyCommissionFils,
+                            description: transDesc,
+                            refId: String(orderNum),
+                            performedBy: 'system',
+                            createdAt: new Date(),
+                        },
+                    },
+                },
+                { new: true, projection: { balanceFils: 1 } }
+            );
+            if (!updated) throw new Error(`Wallet not found for rep ${repId}`);
+            balanceAfterFils = updated.balanceFils;
+        } else {
+            wallet.balanceFils += order.companyCommissionFils;
+            wallet.transactions.push({
+                type: 'company_commission_refund',
+                amountFils: order.companyCommissionFils,
+                balanceAfterFils: wallet.balanceFils,
+                description: transDesc,
+                refId: String(orderNum),
+                performedBy: 'system',
+            });
+            await wallet.save();
+            balanceAfterFils = wallet.balanceFils;
+        }
         dispatchWalletNotification({
             userId: repId,
             type: 'company_commission_refund',
             amountFils: order.companyCommissionFils,
-            balanceAfterFils: wallet.balanceFils,
+            balanceAfterFils,
             description: transDesc,
             refId: String(orderNum),
         });
@@ -725,6 +835,15 @@ async function refundCompanyCommissionOnCancelOrRelease({ order, reason = '', re
 
         return { refunded: true, amountFils: order.companyCommissionFils };
     } catch (err) {
+        // Wallet credit failed after we claimed the refund → give the claim back so
+        // a retry (or reconciliation) can still refund. Never lose the rep's money.
+        if (claimed) {
+            await OrderModelForClaim.updateOne(
+                { _id: order._id },
+                { $set: { companyCommissionDeducted: true } }
+            ).catch(() => {});
+            order.companyCommissionDeducted = true;
+        }
         console.error(`[refundCompanyCommissionOnCancelOrRelease] فشل استرجاع العمولة: ${err.message}`);
         return { refunded: false, error: err.message };
     }

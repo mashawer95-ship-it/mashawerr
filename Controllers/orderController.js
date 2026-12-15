@@ -1519,16 +1519,7 @@ const createOrder = asyncHandler(async (req, res) => {
     try {
         const io = req.app?.get('io') || global.__io;
         if (io && order.status === 'waiting') {
-            const waitingPayload = {
-                orderId: order.orderId,
-                id: String(order._id),
-                status: 'waiting',
-                governorate: order.governorate,
-                orderCategory: order.orderCategory || 'delivery',
-                totalPrice: order.totalPrice,
-                createdAt: order.createdAt || new Date(),
-            };
-            io.emit('new_waiting_order', waitingPayload);
+            broadcastWaitingOrder(io, order);
             logger.info(`[createOrder] Broadcasted new_waiting_order for #${order.orderId}`);
         }
     } catch (broadcastErr) {
@@ -2425,8 +2416,8 @@ const cancelOrder = asyncHandler(async (req, res) => {
     if (order.companyCommissionDeducted && order.companyCommissionFils > 0) {
         try {
             const { refundCompanyCommissionOnCancelOrRelease } = require('../middlewares/Wallet');
+            // refund claims the flag atomically (and reverts it on failure) — no extra write here.
             await refundCompanyCommissionOnCancelOrRelease({ order });
-            await Order.findByIdAndUpdate(order._id, { companyCommissionDeducted: false }).catch(() => {});
         } catch (commErr) {
             logger.error(`[cancelOrder] Failed to refund company commission: ${commErr.message}`);
         }
@@ -2515,76 +2506,8 @@ function getDistanceFromLatLonInKm(lat1, lon1, lat2, lon2) {
     return Number((straightKm * 1.30).toFixed(2));
 }
 
-function extractTaskPickupCoords(task) {
-    if (!task) return null;
-    let lat = task.fromLatitude ?? task.pickupLocation?.lat ?? task.pickupLocation?.latitude ?? task.pickupLatitude ?? task.pickupLat ?? task.latitude ?? task.lat;
-    let lng = task.fromLongitude ?? task.pickupLocation?.lng ?? task.pickupLocation?.longitude ?? task.pickupLongitude ?? task.pickupLng ?? task.longitude ?? task.lng;
-    if (lat != null && lng != null) {
-        let pLat = parseFloat(lat);
-        let pLng = parseFloat(lng);
-        if (!isNaN(pLat) && !isNaN(pLng)) {
-            if (pLat > 40 && pLng < 35) { const t = pLat; pLat = pLng; pLng = t; }
-            if (Math.abs(pLat) > 1.0 && Math.abs(pLng) > 1.0) {
-                return { lat: pLat, lng: pLng };
-            }
-        }
-    }
-    return null;
-}
-
-/**
- * Resilient pickup-coords extractor for an entire Order document.
- * Tries: tasks[0] → allLocationsInOrder (first PICKUP stop) → root order fields.
- * This ensures multi-destination orders (which may lack tasks lat/lng) still
- * appear in the representative's dashboard radius filter.
- */
-function extractOrderPickupCoords(order) {
-    if (!order) return null;
-    // 1. Try task-based coords
-    const firstTask = order.tasks && order.tasks[0];
-    const fromTask = extractTaskPickupCoords(firstTask);
-    if (fromTask) return fromTask;
-
-    // 2. Try allLocationsInOrder — first stop with isFrom === true
-    if (Array.isArray(order.allLocationsInOrder)) {
-        const pickupLoc = order.allLocationsInOrder.find(l => l && l.isFrom === true);
-        if (pickupLoc) {
-            let lat = pickupLoc.lat ?? pickupLoc.latitude ?? pickupLoc.fromLatitude;
-            let lng = pickupLoc.lng ?? pickupLoc.longitude ?? pickupLoc.fromLongitude;
-            if (lat == null && pickupLoc.latLng) {
-                lat = pickupLoc.latLng.lat ?? pickupLoc.latLng.latitude;
-                lng = pickupLoc.latLng.lng ?? pickupLoc.latLng.longitude;
-            }
-            if (lat == null && pickupLoc.location) {
-                lat = pickupLoc.location.lat ?? pickupLoc.location.latitude;
-                lng = pickupLoc.location.lng ?? pickupLoc.location.longitude;
-                if (Array.isArray(pickupLoc.location.coordinates) && pickupLoc.location.coordinates.length >= 2) {
-                    lng = pickupLoc.location.coordinates[0];
-                    lat = pickupLoc.location.coordinates[1];
-                }
-            }
-            if (lat != null && lng != null) {
-                const pLat = parseFloat(lat);
-                const pLng = parseFloat(lng);
-                if (!isNaN(pLat) && !isNaN(pLng) && Math.abs(pLat) > 1.0 && Math.abs(pLng) > 1.0) {
-                    return { lat: pLat, lng: pLng };
-                }
-            }
-        }
-    }
-
-    // 3. Root-level order fields (single-stop fallback)
-    const rootLat = order.fromLatitude ?? order.pickupLocation?.lat ?? order.pickupLocation?.latitude ?? order.latitude;
-    const rootLng = order.fromLongitude ?? order.pickupLocation?.lng ?? order.pickupLocation?.longitude ?? order.longitude;
-    if (rootLat != null && rootLng != null) {
-        const pLat = parseFloat(rootLat);
-        const pLng = parseFloat(rootLng);
-        if (!isNaN(pLat) && !isNaN(pLng) && Math.abs(pLat) > 1.0 && Math.abs(pLng) > 1.0) {
-            return { lat: pLat, lng: pLng };
-        }
-    }
-    return null;
-}
+// extractTaskPickupCoords / extractOrderPickupCoords → utils/orderPickupCoords.js
+const { extractTaskPickupCoords, extractOrderPickupCoords } = require('../utils/orderPickupCoords');
 
 function extractTaskDeliveryCoords(task) {
     if (!task) return null;
@@ -2668,6 +2591,127 @@ async function _getWaitingOrdersBase(orderCategoryFilter) {
     return pending;
 }
 
+// ── Representative broadcast for new / re-opened waiting orders ─────────────
+// Sent ONLY to the representatives room (was io.emit → every connected socket,
+// customers included). The payload carries the pickup point so each rep app can
+// ignore orders far away instead of every rep re-fetching /orders/waiting at the
+// same instant for every new order nationwide (thundering herd).
+function broadcastWaitingOrder(io, order, refId) {
+    if (!io || !order) return;
+    const pickup = extractOrderPickupCoords(order);
+    io.to('role:representative').emit('new_waiting_order', {
+        orderId: refId ?? order.orderId,
+        id: String(order._id),
+        status: 'waiting',
+        governorate: order.governorate,
+        orderCategory: order.orderCategory || 'delivery',
+        totalPrice: order.totalPrice,
+        pickupLat: pickup?.lat,
+        pickupLng: pickup?.lng,
+        createdAt: order.createdAt || new Date(),
+    });
+}
+
+// ── Geo path (preferred) ──────────────────────────────────────────────────────
+// With the representative's coordinates we ask MongoDB directly for waiting
+// orders whose pickup is within WAITING_RADIUS_KM (2dsphere index on
+// {status, pickupGeo}). This scales with "orders near me", not with the number of
+// waiting orders nationwide, and removes the global cap that silently dropped the
+// oldest waiting orders once more than WAITING_BASE_CAP were open.
+const WAITING_RADIUS_KM = 15;
+const WAITING_GEO_LIMIT = 500;
+const EARTH_RADIUS_KM = 6378.1;
+
+function _parseRepCoords(lat, lng) {
+    const la = parseFloat(lat);
+    const ln = parseFloat(lng);
+    if (!Number.isFinite(la) || !Number.isFinite(ln)) return null;
+    if (la < -90 || la > 90 || ln < -180 || ln > 180) return null;
+    if (Math.abs(la) <= 1 && Math.abs(ln) <= 1) return null; // (0,0)-ish = no fix
+    return { lat: la, lng: ln };
+}
+
+// Waiting orders that predate pickupGeo (or have no parseable coords). Shared,
+// short-lived cache: after the one-time backfill this set is ~empty.
+const _legacyWaitingCache = new Map(); // key -> { at, orders, pending }
+async function _getLegacyWaitingOrders(orderCategoryFilter) {
+    const key = JSON.stringify(orderCategoryFilter);
+    const now = Date.now();
+    const entry = _legacyWaitingCache.get(key);
+    if (entry && entry.orders && now - entry.at < WAITING_BASE_TTL_MS) return entry.orders;
+    if (entry && entry.pending) return entry.pending;
+    const pending = Order.find({
+        status: 'waiting',
+        orderCategory: orderCategoryFilter,
+        pickupGeo: { $exists: false },
+    })
+        .sort({ orderId: -1 })
+        .limit(WAITING_BASE_CAP)
+        .lean()
+        .then((orders) => {
+            _legacyWaitingCache.set(key, { at: Date.now(), orders, pending: null });
+            return orders;
+        })
+        .catch((err) => {
+            _legacyWaitingCache.delete(key);
+            throw err;
+        });
+    _legacyWaitingCache.set(key, { at: entry?.at || 0, orders: entry?.orders || null, pending });
+    return pending;
+}
+
+// One-time (per process) backfill of pickupGeo for orders that are waiting right
+// now — covers orders created before this field existed. Bounded & idempotent.
+let _pickupGeoBackfillStarted = false;
+function _backfillWaitingPickupGeoOnce() {
+    if (_pickupGeoBackfillStarted) return;
+    _pickupGeoBackfillStarted = true;
+    (async () => {
+        try {
+            const { buildPickupGeo } = require('../utils/orderPickupCoords');
+            const cursor = Order.find({ status: 'waiting', pickupGeo: { $exists: false } })
+                .select('tasks allLocationsInOrder fromLatitude fromLongitude pickupLocation latitude longitude')
+                .limit(20000)
+                .lean()
+                .cursor();
+            let ops = [];
+            let updated = 0;
+            for await (const o of cursor) {
+                const geo = buildPickupGeo(o);
+                if (!geo) continue;
+                ops.push({ updateOne: { filter: { _id: o._id, pickupGeo: { $exists: false } }, update: { $set: { pickupGeo: geo } } } });
+                if (ops.length >= 500) { await Order.bulkWrite(ops, { ordered: false }); updated += ops.length; ops = []; }
+            }
+            if (ops.length) { await Order.bulkWrite(ops, { ordered: false }); updated += ops.length; }
+            if (updated) logger.info(`[listWaitingOrders] Backfilled pickupGeo for ${updated} waiting order(s)`);
+        } catch (e) {
+            logger.warn(`[listWaitingOrders] pickupGeo backfill failed: ${e.message}`);
+            _pickupGeoBackfillStarted = false; // retry on a later request
+        }
+    })();
+}
+
+async function _getNearbyWaitingOrders(orderCategoryFilter, coords) {
+    _backfillWaitingPickupGeoOnce();
+    const [nearby, legacy] = await Promise.all([
+        Order.find({
+            status: 'waiting',
+            orderCategory: orderCategoryFilter,
+            pickupGeo: {
+                $geoWithin: {
+                    $centerSphere: [[coords.lng, coords.lat], WAITING_RADIUS_KM / EARTH_RADIUS_KM],
+                },
+            },
+        })
+            .limit(WAITING_GEO_LIMIT)
+            .lean(),
+        _getLegacyWaitingOrders(orderCategoryFilter),
+    ]);
+    if (!legacy.length) return nearby;
+    const seen = new Set(nearby.map((o) => String(o._id)));
+    return nearby.concat(legacy.filter((o) => !seen.has(String(o._id))));
+}
+
 /**
  * @description List all waiting orders (for representative dashboard)
  * @route GET /api/orders/waiting
@@ -2705,7 +2749,10 @@ const listWaitingOrders = asyncHandler(async (req, res) => {
 
     // Shared base query: cached briefly + capped (see _getWaitingOrdersBase). Copy objects because
     // the filters below mutate order fields (e.g. o.governorate) and must not leak between reps.
-    let orders = (await _getWaitingOrdersBase(orderCategoryFilter)).map((o) => ({ ...o }));
+    const repCoords = _parseRepCoords(lat, lng);
+    let orders = repCoords
+        ? (await _getNearbyWaitingOrders(orderCategoryFilter, repCoords)).map((o) => ({ ...o }))
+        : (await _getWaitingOrdersBase(orderCategoryFilter)).map((o) => ({ ...o }));
 
     // 2. Filter orders strictly based on gender for passenger trips:
     // - Female representative: sees ONLY passenger orders belonging to females (is_ladies_only OR female client)
@@ -2829,8 +2876,8 @@ const listWaitingOrders = asyncHandler(async (req, res) => {
         });
     }
 
-    // 4. Apply progressive filtering and distanceToPickup calculation if lat and lng are provided
-    // الفلو: 5 كم ثم 10 كم ثم 15 كم فقط — غير كدا لا تظهر أي طلبات
+    // 4. distanceToPickup + 15 km radius when the representative's location is provided
+    // الفلو: كل الطلبات في نطاق 15 كم مرتبة من الأقرب (بدون اختفاء طلبات أبعد لما يظهر طلب أقرب)
     if (lat && lng) {
         const userLat = parseFloat(lat);
         const userLng = parseFloat(lng);
@@ -2845,32 +2892,17 @@ const listWaitingOrders = asyncHandler(async (req, res) => {
             return { ...order, distanceToPickup };
         });
 
-        // Try progressive radius: 5km, 10km, 15km
-        const radii = [5, 10, 15];
-        let filteredOrders = [];
-
-        for (const radius of radii) {
-            filteredOrders = ordersWithDistance.filter(o => o.distanceToPickup !== null && o.distanceToPickup <= radius);
-            if (filteredOrders.length > 0) {
-                break; // Found orders within this radius, stop expanding
-            }
-        }
-
-        // ─── Fallback: If NO orders have parseable coords, show all remaining orders ───
-        // This prevents invisibility for orders created without coordinates (edge case).
-        if (filteredOrders.length === 0 && ordersWithDistance.some(o => o.distanceToPickup === null)) {
-            const ordersWithNoCoords = ordersWithDistance.filter(o => o.distanceToPickup === null);
-            logger.warn(`[listWaitingOrders] ${ordersWithNoCoords.length} order(s) have no pickup coords — showing as fallback`);
-            filteredOrders = ordersWithNoCoords;
-        }
-
-        if (filteredOrders.length > 0) {
-            filteredOrders.sort((a, b) => (a.distanceToPickup ?? 9999) - (b.distanceToPickup ?? 9999));
-            orders = filteredOrders;
-        } else {
-            // لا تظهر أي طلبات خارج نطاق الـ 15 كم
-            orders = [];
-        }
+        // Every order within 15 km, nearest first. The previous "progressive radius"
+        // (5 → 10 → 15 km, stop at the first non-empty ring) made the list unstable:
+        // an order 7 km away vanished as soon as any order appeared within 5 km, and
+        // came back later — representatives saw orders disappear and reappear.
+        // Orders with no parseable pickup coords are kept (they already passed the
+        // governorate/vehicle/gender filters) instead of flickering in and out.
+        const inRange = ordersWithDistance.filter(
+            (o) => o.distanceToPickup === null || o.distanceToPickup <= WAITING_RADIUS_KM
+        );
+        inRange.sort((a, b) => (a.distanceToPickup ?? 9999) - (b.distanceToPickup ?? 9999));
+        orders = inRange;
     }
 
     const { page, limit, skip } = normalizePagination(req.query, { defaultLimit: 20, maxLimit: 50 });
@@ -3158,6 +3190,12 @@ const acceptOrder = asyncHandler(async (req, res) => {
             const target = io.to([...rooms]);
             target.emit('order:accepted', payload);
             target.emit('order:status_changed', payload);
+            // Tiny payload so other representatives drop it from their list instantly
+            // (no re-fetch needed).
+            io.to('role:representative').emit('waiting_order_removed', {
+                orderId: acceptedOrder.orderId || orderIdStr,
+                id: resolvedMongoId,
+            });
             logger.info(`[Socket.IO] Emitted order:accepted for ${orderIdStr} to ${[...rooms].join(', ')}`);
         } else {
             logger.warn('[acceptOrder] Socket.IO instance not found on app');
@@ -3512,7 +3550,7 @@ const markClientDelayed = asyncHandler(async (req, res) => {
  * @access Representative
  */
 const releaseOrder = asyncHandler(async (req, res) => {
-    const { order, storeOrders } = await findOrderFlexible(req.params.id);
+    let { order } = await findOrderFlexible(req.params.id);
     if (!order) {
         return res.status(404).json({ message: 'Order not found' });
     }
@@ -3534,11 +3572,47 @@ const releaseOrder = asyncHandler(async (req, res) => {
         return res.status(403).json({ message: 'Access denied. You are not assigned to this order.' });
     }
 
+    // ─── ATOMIC RELEASE (first, before any money moves) ───────────────────────
+    // Previously: read order → debit rep fee / credit client reward → order.save().
+    // Two concurrent release calls (double tap, client retry) both passed the
+    // status check → fee debited twice + reward credited twice, and the stale
+    // save() could overwrite a concurrent change (client cancel, completion).
+    // Now only the request that actually flips the order wins; the loser gets 409.
+    const acceptedAtTime = order.acceptedAt;
+    const cancelReason = req.body?.reason || 'المندوب اعتذر عن الطلب';
+    const isReturnRelease = order.isReturnOrder || (typeof order.status === 'string' && order.status.startsWith('return_'));
+    const releaseSet = {
+        status: isReturnRelease ? 'return_pending' : 'waiting',
+        representativeId: null,
+        acceptedAt: null,
+        cancellationReason: cancelReason,
+        // تنظيف رسوم إلغاء العميل عند عودة الطلب للانتظار (رسوم اعتذار المندوب تُخصم من محفظته ولا علاقة للعميل بها)
+        cancellationFeeApplied: false,
+        cancellationFeeFils: 0,
+        cancellationRewardFils: 0,
+    };
+    if (!order.clientId && (order.userId || order._doc?.userId)) {
+        releaseSet.clientId = String(order.userId || order._doc?.userId);
+    }
+    const releasedOrder = await Order.findOneAndUpdate(
+        { _id: order._id, status: order.status, representativeId: order.representativeId ?? null },
+        { $set: releaseSet },
+        { new: true }
+    );
+    if (!releasedOrder) {
+        return res.status(409).json({
+            message: 'Order state changed concurrently — it may already be released, cancelled or completed.',
+        });
+    }
+    order = releasedOrder;
+
     // ─── فحص مهلة الإلغاء وخصم الرسوم من محفظة المندوب إذا ألغى بعد انقضاء المهلة ───
     let cancellationFeeApplied = false;
     let cancellationFeeFils = 0;
     let cancellationRewardFils = 0;
-    const acceptedAtTime = order.acceptedAt;
+    // Per-acceptance idempotency key: the same order can be accepted/released by
+    // several reps over its life; each acceptance gets at most one fee/reward.
+    const acceptanceKey = acceptedAtTime ? new Date(acceptedAtTime).getTime() : 'na';
 
     if (acceptedAtTime && oldRepId) {
         try {
@@ -3564,7 +3638,7 @@ const releaseOrder = asyncHandler(async (req, res) => {
                         amountFils: repCancelFeeFils,
                         type: 'cancellation_fee',
                         description: `رسوم إلغاء قبول الأوردر #${refId} بعد تجاوز مهلة ${cancelMinutes} دقيقة`,
-                        refId,
+                        refId: `ORDER_REP_CANCEL_FEE_${refId}_${acceptanceKey}`,
                         performedBy: 'system',
                     });
                     cancellationFeeApplied = true;
@@ -3583,7 +3657,7 @@ const releaseOrder = asyncHandler(async (req, res) => {
                             amountFils: clientRewardFils,
                             type: 'cancellation_reward',
                             description: `تعويض اعتذار المندوب عن الطلب #${refId}`,
-                            refId: `ORDER_REP_CANCEL_REWARD_${refId}`,
+                            refId: `ORDER_REP_CANCEL_REWARD_${refId}_${acceptanceKey}`,
                             performedBy: 'system',
                         });
                         cancellationRewardFils = clientRewardFils;
@@ -3598,21 +3672,7 @@ const releaseOrder = asyncHandler(async (req, res) => {
         }
     }
 
-    const cancelReason = req.body?.reason || 'المندوب اعتذر عن الطلب';
-
-    const isReturn = order.isReturnOrder || (typeof order.status === 'string' && order.status.startsWith('return_'));
-    order.status = isReturn ? 'return_pending' : 'waiting';
-    order.representativeId = null;
-    order.acceptedAt = null;
-    order.cancellationReason = cancelReason;
-    // تنظيف رسوم إلغاء العميل عند عودة الطلب للانتظار (رسوم اعتذار المندوب خُصمت من محفظته ولا علاقة للعميل بها)
-    order.cancellationFeeApplied = false;
-    order.cancellationFeeFils = 0;
-    order.cancellationRewardFils = 0;
-    if (!order.clientId && (order.userId || order._doc?.userId)) {
-        order.clientId = String(order.userId || order._doc?.userId);
-    }
-    await order.save();
+    // (status / representativeId already released atomically above)
 
     if (oldRepId) {
         try {
@@ -3626,8 +3686,8 @@ const releaseOrder = asyncHandler(async (req, res) => {
     if (order.companyCommissionDeducted && order.companyCommissionFils > 0) {
         try {
             const { refundCompanyCommissionOnCancelOrRelease } = require('../middlewares/Wallet');
+            // refund claims the flag atomically (and reverts it on failure) — no extra write here.
             await refundCompanyCommissionOnCancelOrRelease({ order });
-            await Order.findByIdAndUpdate(order._id, { companyCommissionDeducted: false }).catch(() => {});
         } catch (commErr) {
             logger.error(`[releaseOrder] Failed to refund company commission: ${commErr.message}`);
         }
@@ -3658,35 +3718,28 @@ const releaseOrder = asyncHandler(async (req, res) => {
                 message: 'عادت حالة الطلب للانتظار للبحث عن مندوب جديد',
             };
 
-            for (const r of targetRooms) {
-                io.to(r).emit('order:status_changed', payload);
-                io.to(r).emit('order:back_to_waiting', payload);
-                io.to(r).emit('order:released', {
-                    orderId: refId,
-                    _id: mongoId,
-                    id: mongoId,
-                    status: resetStatus,
-                    cancellationFeeApplied,
-                    cancellationFeeFils,
-                });
-                try {
-                    io.of('/tracking').to(r).emit('order:status_changed', payload);
-                    io.of('/tracking').to(r).emit('order:back_to_waiting', payload);
-                    io.of('/tracking').to(r).emit('order:released', payload);
-                } catch (_) {}
-            }
+            // One emit per event to the union of rooms (each socket gets it once).
+            const roomList = [...targetRooms];
+            const root = io.to(roomList);
+            root.emit('order:status_changed', payload);
+            root.emit('order:back_to_waiting', payload);
+            root.emit('order:released', {
+                orderId: refId,
+                _id: mongoId,
+                id: mongoId,
+                status: resetStatus,
+                cancellationFeeApplied,
+                cancellationFeeFils,
+            });
+            try {
+                const trk = io.of('/tracking').to(roomList);
+                trk.emit('order:status_changed', payload);
+                trk.emit('order:back_to_waiting', payload);
+                trk.emit('order:released', payload);
+            } catch (_) {}
 
             if (resetStatus === 'waiting') {
-                const waitingPayload = {
-                    orderId: refId,
-                    id: mongoId,
-                    status: 'waiting',
-                    governorate: order.governorate,
-                    orderCategory: order.orderCategory || 'delivery',
-                    totalPrice: order.totalPrice,
-                    createdAt: order.createdAt || new Date(),
-                };
-                io.emit('new_waiting_order', waitingPayload);
+                broadcastWaitingOrder(io, order, refId);
                 logger.info(`[releaseOrder] Broadcasted new_waiting_order for #${refId}`);
             }
 

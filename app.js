@@ -289,6 +289,11 @@ io.on('connection', (socket) => {
     if (socket.user?.id) {
         socket.join(`user:${socket.user.id}`);
     }
+    // Representatives get waiting-order broadcasts (new / re-opened / taken).
+    const _ut = String(socket.user?.userType || '').toLowerCase().trim();
+    if (['representative', 'agent', 'driver', 'rep', 'captain', 'delegate'].includes(_ut)) {
+        socket.join('role:representative');
+    }
 
     // Join a room for a specific order
     socket.on('join_order', async ({ orderId } = {}) => {

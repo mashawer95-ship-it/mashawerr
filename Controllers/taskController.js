@@ -143,8 +143,13 @@ function broadcastToOrderRooms(req, order, rawOrderId, event, data) {
         order.userId ? `user:${order.userId}` : null,
     ].filter(Boolean));
 
-    for (const r of rooms) {
-        emitSocket(req, r, event, data);
+    // Single emit to the union of rooms → each socket receives the event once
+    // (was one emit per room → up to 5 duplicates per customer socket).
+    try {
+        const io = req.app.get('io');
+        if (io && rooms.size) io.to([...rooms]).emit(event, data);
+    } catch (e) {
+        console.error('[Socket.IO] emit error:', e.message);
     }
 }
 

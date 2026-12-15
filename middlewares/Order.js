@@ -254,6 +254,21 @@ const OrderSchema = new mongoose.Schema(
         // ─── Idempotency Fields (Durable Ground Truth) ───────────────────────────
         idempotencyKey: { type: String, trim: true, default: null },
         idempotencyPayloadHash: { type: String, trim: true, default: null },
+
+        // GeoJSON pickup point (derived from tasks / allLocationsInOrder on save).
+        // Backs the 2dsphere index used by GET /orders/waiting so a representative's
+        // "orders within 15 km" is an indexed query instead of scanning a capped,
+        // nationwide list in JS. Absent when the order has no valid pickup coords.
+        pickupGeo: {
+            type: new mongoose.Schema(
+                {
+                    type: { type: String, enum: ['Point'], required: true },
+                    coordinates: { type: [Number], required: true },
+                },
+                { _id: false }
+            ),
+            default: undefined,
+        },
     },
     { timestamps: true }
 );
@@ -268,6 +283,9 @@ OrderSchema.index({ clientId: 1, status: 1, createdAt: -1, _id: -1 });
 OrderSchema.index({ representativeId: 1, createdAt: -1, _id: -1 });
 OrderSchema.index({ representativeId: 1, orderId: -1, _id: -1 });
 OrderSchema.index({ orderId: -1, _id: -1 });
+// Waiting-orders radius lookup for representatives (status equality + $geoWithin).
+// 2dsphere indexes skip documents without pickupGeo, so legacy orders are unaffected.
+OrderSchema.index({ status: 1, pickupGeo: '2dsphere' }, { name: 'status_pickupGeo_2dsphere' });
 
 // ─── Durable Idempotency Compound Index (User-Scoped) ─────────────────────────
 // Partial index ignores null/missing/empty idempotencyKey to allow non-idempotent
@@ -286,6 +304,14 @@ OrderSchema.index(
 OrderSchema.pre('validate', function () {
     if (!this.clientId && (this.userId || this._doc?.userId)) {
         this.clientId = String(this.userId || this._doc?.userId);
+    }
+    // Keep the geo pickup point in sync with the pickup coordinates.
+    if (this.isNew || !this.pickupGeo || this.isModified('tasks') || this.isModified('allLocationsInOrder')) {
+        try {
+            const { buildPickupGeo } = require('../utils/orderPickupCoords');
+            const geo = buildPickupGeo(this);
+            if (geo) this.pickupGeo = geo;
+        } catch (_) { /* never block an order write on geo derivation */ }
     }
 });
 

@@ -52,22 +52,19 @@ class DeliveryEventBus {
                     ...data,
                 };
 
-                if (io) {
-                    for (const room of rooms) {
-                        for (const eventName of eventNames) {
-                            // Default namespace broadcast
-                            io.to(room).emit(eventName, socketPayload);
-
-                            // /tracking namespace broadcast
-                            try {
-                                io.of('/tracking').to(room).emit(eventName, socketPayload);
-                            } catch (e) { }
-
-                            // /ride namespace broadcast
-                            try {
-                                io.of('/ride').to(room).emit(eventName, socketPayload);
-                            } catch (e) { }
-                        }
+                // ONE emit per (event, namespace) to the union of rooms.
+                // Socket.IO de-duplicates per socket for io.to([...rooms]), so a client
+                // that sits in order:<num>, order:<mongo>, trip:*, user:* receives each
+                // event exactly once. The old room×event×namespace loop delivered the
+                // same event up to ~5× per socket (duplicate photo-review dialogs,
+                // repeated HTTP refreshes on the device) and produced ~150 Redis-adapter
+                // publishes per PoD action.
+                const roomList = [...new Set((rooms || []).filter(Boolean))];
+                if (io && roomList.length) {
+                    for (const eventName of eventNames) {
+                        io.to(roomList).emit(eventName, socketPayload);
+                        try { io.of('/tracking').to(roomList).emit(eventName, socketPayload); } catch (e) { }
+                        try { io.of('/ride').to(roomList).emit(eventName, socketPayload); } catch (e) { }
                     }
                 }
             }
