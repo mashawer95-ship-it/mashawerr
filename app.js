@@ -281,161 +281,203 @@ io.use(socketAuthMiddleware);
 io.on('connection', (socket) => {
     logger.debug(`[Socket.IO] Client connected: ${socket.id} → user ${socket.user?.id}`);
 
+    // ⚡ Every authenticated socket is ALWAYS in its own user room (zero DB cost).
+    // Critical order events (order:accepted …) are also emitted to `user:<clientId>`,
+    // so the client receives them even if its `join_order` has not completed yet
+    // (cold start, reconnect, slow DB). Previously this depended on the client
+    // emitting `join_user`, which only happened when a cached user id existed.
+    if (socket.user?.id) {
+        socket.join(`user:${socket.user.id}`);
+    }
+
     // Join a room for a specific order
-    socket.on('join_order', async ({ orderId }) => {
+    socket.on('join_order', async ({ orderId } = {}) => {
         if (!orderId) return;
+        orderId = String(orderId).trim();
+        const requestedRoom = `order:${orderId}`;
 
-        // ─── Resilient Order Lookup (supports numeric orderId AND ObjectId) ─────
-        // parseInt fails silently for ObjectId strings → use dual-lookup strategy
-        const mongoose = require('mongoose');
-        async function _findOrder(id) {
-            const { Order } = require('./middlewares/Order');
-            const strId = String(id).trim();
-            const numId = Number(strId);
-            if (!isNaN(numId) && numId > 0) {
-                const o = await Order.findOne({ orderId: numId }).lean();
-                if (o) return o;
-            }
-            if (mongoose.isValidObjectId(strId)) {
-                const o = await Order.findOne({ _id: strId }).lean();
-                if (o) return o;
-            }
-            // Fallback: try string orderId field (for store/business orders)
-            return await Order.findOne({ orderId: strId }).lean();
-        }
-
-        // سكيورتي: تحقق إن المستخدم صاحب الطلب أو ممثل تسليم قبل إضافته للـ room
-        let order = null;
-        try {
-            order = await _findOrder(orderId);
-
-            if (!order) {
-                logger.warn(`[Socket.IO] join_order rejected: order ${orderId} not found (socket: ${socket.id})`);
-                return;
-            }
-
-            const userId = socket.user?.id;
-            const userType = socket.user?.userType?.toLowerCase();
-            const isAdmin = socket.user?.isAdmin;
-
-            // المسموح لهم بالانضمام للـ room:
-            // • العميل صاحب الطلب (clientId أو userId)
-            // • المندوب المعين للطلب
-            // • الأدمين والإدارة
-            const isOrderOwner  = (order.clientId?.toString() === userId) || (order.userId?.toString() === userId);
-            const isAssignedRep = order.representativeId?.toString() === userId;
-            const isStaff       = isAdmin || ['admin', 'administration'].includes(userType);
-
-            if (!isOrderOwner && !isAssignedRep && !isStaff) {
-                logger.warn(`[Socket.IO] join_order DENIED: user ${userId} (${userType}) tried to join order ${orderId}`);
-                socket.emit('error', { message: 'Access denied to this order room' });
-                return;
-            }
-        } catch (err) {
-            // SECURITY: fail CLOSED. Previously an auth-check error let the join proceed.
-            logger.error(`[Socket.IO] join_order auth check failed: ${err.message}`);
-            socket.emit('error', { message: 'Unable to verify order access, please retry' });
+        // ♻️ Idempotent join: the Flutter client may send join_order several times on the
+        // same socket (onConnect + onReconnect, two services, page re-init). Each join used
+        // to cost up to 3 order lookups + track + session queries. Dedupe per socket.
+        if (socket.rooms.has(requestedRoom)) {
+            socket.emit('joined_order', { orderId, room: requestedRoom, alreadyJoined: true });
             return;
         }
+        socket.data.pendingJoins = socket.data.pendingJoins || new Set();
+        if (socket.data.pendingJoins.has(orderId)) return;
+        socket.data.pendingJoins.add(orderId);
+        try {
 
-        const room = `order:${orderId}`;
-        socket.join(room);
-        if (order) {
+            // ─── Resilient Order Lookup (supports numeric orderId AND ObjectId) ─────
+            // parseInt fails silently for ObjectId strings → use dual-lookup strategy
+            const mongoose = require('mongoose');
+            // Only the fields needed for auth + state sync (avoids loading full order docs
+            // with tasks/photos on every join — this handler runs on every (re)connect).
+            const JOIN_PROJECTION = '_id orderId clientId userId representativeId status';
+            async function _findOrder(id) {
+                const { Order } = require('./middlewares/Order');
+                const strId = String(id).trim();
+                const numId = Number(strId);
+                if (!isNaN(numId) && numId > 0) {
+                    const o = await Order.findOne({ orderId: numId }).select(JOIN_PROJECTION).lean();
+                    if (o) return o;
+                }
+                if (mongoose.isValidObjectId(strId)) {
+                    const o = await Order.findOne({ _id: strId }).select(JOIN_PROJECTION).lean();
+                    if (o) return o;
+                }
+                // Fallback: try string orderId field (for store/business orders)
+                return await Order.findOne({ orderId: strId }).select(JOIN_PROJECTION).lean();
+            }
+
+            // سكيورتي: تحقق إن المستخدم صاحب الطلب أو ممثل تسليم قبل إضافته للـ room
+            let order = null;
+            try {
+                order = await _findOrder(orderId);
+
+                if (!order) {
+                    logger.warn(`[Socket.IO] join_order rejected: order ${orderId} not found (socket: ${socket.id})`);
+                    return;
+                }
+
+                const userId = socket.user?.id;
+                const userType = socket.user?.userType?.toLowerCase();
+                const isAdmin = socket.user?.isAdmin;
+
+                // المسموح لهم بالانضمام للـ room:
+                // • العميل صاحب الطلب (clientId أو userId)
+                // • المندوب المعين للطلب
+                // • الأدمين والإدارة
+                const isOrderOwner  = (order.clientId?.toString() === userId) || (order.userId?.toString() === userId);
+                const isAssignedRep = order.representativeId?.toString() === userId;
+                const isStaff       = isAdmin || ['admin', 'administration'].includes(userType);
+
+                if (!isOrderOwner && !isAssignedRep && !isStaff) {
+                    logger.warn(`[Socket.IO] join_order DENIED: user ${userId} (${userType}) tried to join order ${orderId}`);
+                    socket.emit('error', { message: 'Access denied to this order room' });
+                    return;
+                }
+            } catch (err) {
+                // SECURITY: fail CLOSED. Previously an auth-check error let the join proceed.
+                logger.error(`[Socket.IO] join_order auth check failed: ${err.message}`);
+                socket.emit('error', { message: 'Unable to verify order access, please retry' });
+                return;
+            }
+
+            const room = requestedRoom;
+            const joinedRooms = [room];
             if (order._id) {
-                socket.join(`order:${order._id.toString()}`);
-                socket.join(`trip:${order._id.toString()}`);
+                joinedRooms.push(`order:${order._id.toString()}`, `trip:${order._id.toString()}`);
             }
             if (order.orderId != null) {
-                socket.join(`order:${order.orderId.toString()}`);
-                socket.join(`trip:${order.orderId.toString()}`);
+                joinedRooms.push(`order:${order.orderId.toString()}`, `trip:${order.orderId.toString()}`);
             }
-        }
-        if (socket.user?.id) {
-            socket.join(`user:${socket.user.id}`);
-        }
-        logger.debug(`[Socket.IO] ${socket.id} (user:${socket.user?.id}) joined room ${room}`);
-        socket.emit('joined_order', { orderId, room });
+            socket.join(joinedRooms);
+            // Remember aliases so leave_order can leave all of them.
+            socket.data.orderRooms = socket.data.orderRooms || {};
+            socket.data.orderRooms[orderId] = joinedRooms;
+            logger.debug(`[Socket.IO] ${socket.id} (user:${socket.user?.id}) joined room ${room}`);
+            socket.emit('joined_order', { orderId, room });
 
-        // 🔄 State Sync: If the client missed an event while disconnected/backgrounded,
-        // send them the current status immediately upon joining.
-        try {
-            if (!order) order = await _findOrder(orderId);
-            const isCompletedOrder = order && ['delivered', 'completed', 'returned', 'finished'].includes(order.status?.toLowerCase());
-            const isDelivery = order && (order.status === 'delivering' || order.status === 'picked_up' || order.status === 'on_way_to_delivery');
-
-            if (order && order.status) {
-                // Emit only to this specific socket, not the whole room
-                socket.emit('order:status_changed', {
-                    orderId: order.orderId ?? orderId,
-                    status: order.status,
-                    phase: isDelivery ? 'DELIVERY' : (order.status === 'accepted' ? 'PICKUP' : undefined),
-                    message: 'State sync on connect'
-                });
-                logger.debug(`[Socket.IO] Synced state '${order.status}' for order ${orderId} to socket ${socket.id}`);
-
-                if (isCompletedOrder) {
-                    socket.emit('order:completed', {
-                        orderId: order.orderId ?? orderId,
-                        status: order.status,
-                        isCompleted: true,
-                        allTasksCompleted: true,
-                        message: 'State sync on connect (completed)'
-                    });
-                    logger.debug(`[Socket.IO] Synced order:completed for order ${orderId} to socket ${socket.id}`);
-                }
-            }
-
-            // 🔄 Sync PoD Track Data on reconnect — so driver recovers after backgrounding
+            // 🔄 State Sync: If the client missed an event while disconnected/backgrounded,
+            // send them the current status immediately upon joining.
             try {
-                const { DeliveryOrderTracker } = require('./services/DeliveryOrderTracker');
-                const trackData = order ? await DeliveryOrderTracker.getOrderTrack(order.orderId || orderId) : null;
-                if (trackData && !trackData.isAllCompleted) {
-                    socket.emit('order:track_updated', {
-                        orderId: order?.orderId || orderId,
-                        ...trackData,
+                // ⚠️ RACE FIX: `order` was read BEFORE socket.join(). If the representative
+                // accepted in between, the accept event went to a room this socket was not in
+                // yet, and the sync below used to replay the STALE 'waiting' status → the
+                // client never learned about the acceptance. Re-read the status now that the
+                // socket is in the room: any change after this point is delivered live, any
+                // change before it is caught here. One indexed _id lookup, 2 fields.
+                const { Order } = require('./middlewares/Order');
+                const fresh = await Order.findById(order._id).select('status representativeId').lean();
+                if (fresh) {
+                    order = { ...order, status: fresh.status, representativeId: fresh.representativeId };
+                }
+                const isCompletedOrder = order && ['delivered', 'completed', 'returned', 'finished'].includes(order.status?.toLowerCase());
+                const isDelivery = order && (order.status === 'delivering' || order.status === 'picked_up' || order.status === 'on_way_to_delivery');
+
+                if (order && order.status) {
+                    // Emit only to this specific socket, not the whole room
+                    socket.emit('order:status_changed', {
+                        orderId: order.orderId ?? orderId,
+                        _id: order._id ? String(order._id) : undefined,
+                        status: order.status,
+                        representativeId: order.representativeId ? String(order.representativeId) : undefined,
+                        isStateSync: true,
+                        phase: isDelivery ? 'DELIVERY' : (order.status === 'accepted' ? 'PICKUP' : undefined),
                         message: 'State sync on connect'
                     });
-                    logger.debug(`[Socket.IO] Synced track data for order ${orderId} stop=${trackData.currentStopIndex} phase=${trackData.phase}`);
-                }
-            } catch (_) { }
+                    logger.debug(`[Socket.IO] Synced state '${order.status}' for order ${orderId} to socket ${socket.id}`);
 
-            // Sync PoD Session state
-            const { DeliverySession } = require('./models/DeliverySession');
-            const strOrderId = String(orderId);
-            const session = await DeliverySession.findOne({
-                $or: [
-                    { orderId: strOrderId },
-                    { orderId: isNaN(Number(strOrderId)) ? strOrderId : Number(strOrderId) }
-                ]
-            }).sort({ createdAt: -1 }).lean();
-            if (isCompletedOrder || (session && (session.subState === 'WAITING_OTP' || session.state === 'COMPLETED'))) {
-                socket.emit('delivery_session:approved', {
-                    orderId,
-                    sessionId: session?.sessionId || 'completed',
-                    isApproved: true,
-                    allTasksCompleted: isCompletedOrder || session?.state === 'COMPLETED',
-                    subState: session?.subState || 'NONE',
-                    otpVersion: session?.otpVersion,
-                    message: 'PoD State sync on connect'
-                });
-                socket.emit('order:pod_approved', {
-                    orderId,
-                    sessionId: session?.sessionId || 'completed',
-                    isApproved: true,
-                    allTasksCompleted: isCompletedOrder || session?.state === 'COMPLETED',
-                });
-                logger.debug(`[Socket.IO] Synced PoD approved state for order ${orderId} to socket ${socket.id}`);
+                    if (isCompletedOrder) {
+                        socket.emit('order:completed', {
+                            orderId: order.orderId ?? orderId,
+                            status: order.status,
+                            isCompleted: true,
+                            allTasksCompleted: true,
+                            message: 'State sync on connect (completed)'
+                        });
+                        logger.debug(`[Socket.IO] Synced order:completed for order ${orderId} to socket ${socket.id}`);
+                    }
+                }
+
+                // 🔄 Sync PoD Track Data on reconnect — so driver recovers after backgrounding
+                try {
+                    const { DeliveryOrderTracker } = require('./services/DeliveryOrderTracker');
+                    const trackData = order ? await DeliveryOrderTracker.getOrderTrack(order.orderId || orderId) : null;
+                    if (trackData && !trackData.isAllCompleted) {
+                        socket.emit('order:track_updated', {
+                            orderId: order?.orderId || orderId,
+                            ...trackData,
+                            message: 'State sync on connect'
+                        });
+                        logger.debug(`[Socket.IO] Synced track data for order ${orderId} stop=${trackData.currentStopIndex} phase=${trackData.phase}`);
+                    }
+                } catch (_) { }
+
+                // Sync PoD Session state
+                const { DeliverySession } = require('./models/DeliverySession');
+                const strOrderId = String(orderId);
+                const session = await DeliverySession.findOne({
+                    $or: [
+                        { orderId: strOrderId },
+                        { orderId: isNaN(Number(strOrderId)) ? strOrderId : Number(strOrderId) }
+                    ]
+                }).sort({ createdAt: -1 }).lean();
+                if (isCompletedOrder || (session && (session.subState === 'WAITING_OTP' || session.state === 'COMPLETED'))) {
+                    socket.emit('delivery_session:approved', {
+                        orderId,
+                        sessionId: session?.sessionId || 'completed',
+                        isApproved: true,
+                        allTasksCompleted: isCompletedOrder || session?.state === 'COMPLETED',
+                        subState: session?.subState || 'NONE',
+                        otpVersion: session?.otpVersion,
+                        message: 'PoD State sync on connect'
+                    });
+                    socket.emit('order:pod_approved', {
+                        orderId,
+                        sessionId: session?.sessionId || 'completed',
+                        isApproved: true,
+                        allTasksCompleted: isCompletedOrder || session?.state === 'COMPLETED',
+                    });
+                    logger.debug(`[Socket.IO] Synced PoD approved state for order ${orderId} to socket ${socket.id}`);
+                }
+            } catch (err) {
+                logger.error(`[Socket.IO] Error syncing state for order ${orderId}: ${err.message}`);
             }
-        } catch (err) {
-            logger.error(`[Socket.IO] Error syncing state for order ${orderId}: ${err.message}`);
+        } finally {
+            socket.data.pendingJoins?.delete(orderId);
         }
     });
 
     // Leave a room (cleanup)
-    socket.on('leave_order', ({ orderId }) => {
+    socket.on('leave_order', ({ orderId } = {}) => {
         if (!orderId) return;
+        orderId = String(orderId).trim();
         const room = `order:${orderId}`;
-        socket.leave(room);
+        const rooms = socket.data.orderRooms?.[orderId] || [room];
+        rooms.forEach((r) => socket.leave(r));
+        if (socket.data.orderRooms) delete socket.data.orderRooms[orderId];
         logger.debug(`[Socket.IO] ${socket.id} left room ${room}`);
     });
 

@@ -3125,6 +3125,47 @@ const acceptOrder = asyncHandler(async (req, res) => {
     const resolvedMongoId = acceptedOrder._id ? String(acceptedOrder._id) : null;
     const orderIdStr = resolvedNumericId || resolvedMongoId || String(rawId);
 
+    // ─── ⚡ Emit order:accepted via Socket.IO — FIRST, before any other I/O ──
+    // Previously this ran AFTER the Redis publish block (which awaits an extra
+    // User.findById + a Redis round-trip), adding latency to the one event the
+    // customer is staring at. The tracking-service publish is not needed for the
+    // customer card, so it now runs after this emit.
+    //
+    // io.to([...rooms]) sends each event ONCE per socket even if the socket is in
+    // several of the rooms (order:<mongoId>, order:<numericId>, user:<clientId>).
+    // Before, a client in all 3 rooms received 3× order:accepted + 3× status_changed
+    // (6 callbacks → 6 card rebuilds + duplicate HTTP calls on the device, and 8
+    // separate Redis-adapter publishes per acceptance on the server).
+    try {
+        const io = req.app.get('io');
+        if (io) {
+            const payload = {
+                orderId: acceptedOrder.orderId || orderIdStr,
+                _id: resolvedMongoId,
+                status: 'accepted',
+                representativeId: acceptedOrder.representativeId ? String(acceptedOrder.representativeId) : undefined,
+                order: formatted,
+                message: 'تم قبول طلبك من قِبَل المندوب',
+            };
+
+            const rooms = new Set();
+            if (resolvedMongoId) rooms.add(`order:${resolvedMongoId}`);
+            if (resolvedNumericId) rooms.add(`order:${resolvedNumericId}`);
+            if (acceptedOrder.clientId) rooms.add(`user:${acceptedOrder.clientId}`);
+            if (acceptedOrder.userId) rooms.add(`user:${acceptedOrder.userId}`);
+            rooms.add('admin:orders');
+
+            const target = io.to([...rooms]);
+            target.emit('order:accepted', payload);
+            target.emit('order:status_changed', payload);
+            logger.info(`[Socket.IO] Emitted order:accepted for ${orderIdStr} to ${[...rooms].join(', ')}`);
+        } else {
+            logger.warn('[acceptOrder] Socket.IO instance not found on app');
+        }
+    } catch (socketErr) {
+        logger.error('[acceptOrder] Failed to emit order:accepted:', socketErr.message);
+    }
+
     // ─── Publish to Redis → tracking-service ─────────────────────────────────
     try {
         const { getRedisClient } = require('../config/redis');
@@ -3161,40 +3202,6 @@ const acceptOrder = asyncHandler(async (req, res) => {
         }
     } catch (redisErr) {
         console.error('[acceptOrder] Redis publish error:', redisErr.message);
-    }
-
-    // ─── ⚡ Emit order:accepted via Socket.IO → order room ──────────────────
-    try {
-        const io = req.app.get('io');
-        if (io) {
-            const payload = {
-                orderId: acceptedOrder.orderId || orderIdStr,
-                _id: resolvedMongoId,
-                status: 'accepted',
-                order: formatted,
-                message: 'تم قبول طلبك من قِبَل المندوب',
-            };
-
-            if (resolvedMongoId) {
-                io.to(`order:${resolvedMongoId}`).emit('order:accepted', payload);
-                io.to(`order:${resolvedMongoId}`).emit('order:status_changed', payload);
-            }
-            if (resolvedNumericId && resolvedNumericId !== resolvedMongoId) {
-                io.to(`order:${resolvedNumericId}`).emit('order:accepted', payload);
-                io.to(`order:${resolvedNumericId}`).emit('order:status_changed', payload);
-            }
-            if (acceptedOrder.clientId) {
-                io.to(`user:${acceptedOrder.clientId}`).emit('order:accepted', payload);
-                io.to(`user:${acceptedOrder.clientId}`).emit('order:status_changed', payload);
-            }
-            io.to('admin:orders').emit('order:accepted', payload);
-            io.to('admin:orders').emit('order:status_changed', payload);
-            console.log(`[Socket.IO] ✅ Emitted order:accepted to rooms (order:${resolvedMongoId}, order:${resolvedNumericId}) and user:${acceptedOrder.clientId}`);
-        } else {
-            console.warn('[acceptOrder] ⚠️ Socket.IO instance not found on app');
-        }
-    } catch (socketErr) {
-        console.error('[acceptOrder] ❌ Failed to emit order:accepted:', socketErr.message);
     }
 
     // ─── إشعار FCM للعميل ────────────────────────────────────────────────
