@@ -22,6 +22,7 @@ const {
     searchOrderByNumber,
     getAdminOrderFinancialStats,
     getActiveOrders,
+    getRepActiveOrder,
 } = require('../Controllers/orderController');
 
 router.get('/admin/financial-stats', verifyToken, authorize('admin', 'administration', 'agent'), getAdminOrderFinancialStats);
@@ -32,6 +33,7 @@ router.post('/', verifyToken, createOrder);
 router.get('/active', verifyToken, getActiveOrders);                                 // GET  /api/orders/active   — للعميل: الطلبات النشطة (الحد 2)
 router.get('/waiting', verifyToken, listWaitingOrders);                              // GET  /api/orders/waiting  — للمندوب: قائمة الطلبات المتاحة
 router.get('/user/:userId', verifyToken, listOrdersByUserId);                        // GET  /api/orders/user/:userId  — للعميل: جميع طلباته
+router.get('/rep/active', verifyToken, getRepActiveOrder);                               // GET  /api/orders/rep/active — للمندوب: أوردره النشط الحالي (للاستعادة)
 router.get('/representative/:repId', verifyToken, listOrdersByRepresentativeId);     // GET  /api/orders/representative/:repId — للمندوب: جميع طلباته
 // ─── PoD V2 (Static confirmations routes FIRST before /:id) ───────────────────
 router.get('/pod/confirmations', verifyToken, podController.getCustomerConfirmations);

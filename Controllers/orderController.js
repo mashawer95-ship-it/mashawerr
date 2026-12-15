@@ -867,6 +867,37 @@ async function enrichOrdersWithDeliveryPhotos(req, formattedOrders) {
  * @route GET /api/orders/representative/:repId
  * @access Public (representative)
  */
+/**
+ * GET /api/orders/rep/active — the rep's CURRENT active order (or null).
+ *
+ * Used on every app open for direct restoration to the order map. Replaces
+ * fetching a whole page of the rep's history (+ countDocuments + profile join)
+ * just to find one active order: here it is a single indexed findOne
+ * ({ representativeId, status }) and the rep id comes from the token only.
+ */
+const getRepActiveOrder = asyncHandler(async (req, res) => {
+    const repId = req.user?.id?.toString();
+    if (!repId) return res.status(401).json({ message: 'Unauthorized' });
+
+    const { REP_ACTIVE_ORDER_STATUSES } = require('../constants/orderTypes');
+    const order = await Order.findOne({
+        representativeId: repId,
+        status: { $in: REP_ACTIVE_ORDER_STATUSES },
+        isBusinessOrder: { $ne: true },
+        orderCategory: { $ne: 'business' },
+    })
+        .sort({ acceptedAt: -1, _id: -1 })
+        .lean();
+
+    res.set('Cache-Control', 'no-store');
+    if (!order) return res.status(200).json({ success: true, order: null });
+
+    const commissionCfg = await getCachedRepCommission().catch(() => null);
+    let [formatted] = await enrichOrdersWithClientData(req, [formatOrder(req, order, commissionCfg)]);
+    [formatted] = await enrichOrdersWithVehicleData(req, [formatted]);
+    return res.status(200).json({ success: true, order: formatted });
+});
+
 const listOrdersByRepresentativeId = asyncHandler(async (req, res) => {
     const repId = (req.params.repId || '').trim();
     const { error } = joi
@@ -4384,6 +4415,7 @@ module.exports = {
     listOrders,
     listOrdersByUserId,
     listOrdersByRepresentativeId,
+    getRepActiveOrder,
     listWaitingOrders,
     createOrder,
     getOrderById,

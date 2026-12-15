@@ -60,8 +60,25 @@ const TASK_TYPE_LABELS_AR = Object.freeze({
     delivery: 'توصيل',
 });
 
+/**
+ * Statuses in which an order is still "in the rep's hands" (assigned & not
+ * finished). Single source of truth for app-open restoration and for the
+ * background-location token checks.
+ */
+const REP_ACTIVE_ORDER_STATUSES = Object.freeze([
+    'accepted',
+    'confirmed',
+    'processing',
+    'in_progress',
+    'delivering',
+    'shipped',
+    'return_accepted',
+    'return_delivering',
+]);
+
 module.exports = {
     ORDER_STATUSES,
+    REP_ACTIVE_ORDER_STATUSES,
     TASK_STATUSES,
     TASK_TYPES,
     ORDER_STATUS_LABELS_AR,

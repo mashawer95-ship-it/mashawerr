@@ -282,6 +282,8 @@ OrderSchema.index({ userId: 1, createdAt: -1, _id: -1 });
 OrderSchema.index({ clientId: 1, status: 1, createdAt: -1, _id: -1 });
 OrderSchema.index({ representativeId: 1, createdAt: -1, _id: -1 });
 OrderSchema.index({ representativeId: 1, orderId: -1, _id: -1 });
+// Rep's current active order (app-open restoration / background-location checks)
+OrderSchema.index({ representativeId: 1, status: 1, acceptedAt: -1 });
 OrderSchema.index({ orderId: -1, _id: -1 });
 // Waiting-orders radius lookup for representatives (status equality + $geoWithin).
 // 2dsphere indexes skip documents without pickupGeo, so legacy orders are unaffected.

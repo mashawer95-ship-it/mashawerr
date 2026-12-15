@@ -219,7 +219,7 @@ async function processLocationUpdate(socket, nsp, payload) {
             'lastLocation.lat': newLoc.lat,
             'lastLocation.lng': newLoc.lng,
             'lastLocation.updatedAt': new Date(),
-        }).exec();
+        }).exec().catch(() => {});
     } catch (_) {}
 
     // ── Step 4: Throttle check ────────────────────────────────────────────────

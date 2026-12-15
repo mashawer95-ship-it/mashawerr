@@ -28,6 +28,18 @@ const {
  */
 router.post('/location', verifyToken, locationUpdateLimiter, validateLocation, updateDriverLocation);
 
+// ─── Background location (app closed / backgrounded) ──────────────────────────
+// bg-token: normal access token → short scoped token bound to ONE active order.
+// bg:       scoped token only; location broadcast to the customer, NEVER reroutes
+//           (no Google Routes cost while the rep isn't looking at the map).
+const {
+    requireLocationToken,
+    issueBgLocationToken,
+    postBgLocation,
+} = require('../Controllers/bgLocationController');
+router.post('/location/bg-token', verifyToken, tripApiLimiter, issueBgLocationToken);
+router.post('/location/bg', requireLocationToken, locationUpdateLimiter, postBgLocation);
+
 /**
  * @route   GET /api/driver/:driverId/location
  * @desc    Get last known GPS position of a driver

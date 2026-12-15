@@ -110,7 +110,7 @@ const updateDriverLocation = asyncHandler(async (req, res) => {
             'lastLocation.lat': location.lat,
             'lastLocation.lng': location.lng,
             'lastLocation.updatedAt': new Date(),
-        }).exec();
+        }).exec().catch(() => {});
     } catch (_) {}
 
     const destination = req.body.destination || (req.body.destinationLat != null && req.body.destinationLng != null ? { lat: Number(req.body.destinationLat), lng: Number(req.body.destinationLng) } : null);
