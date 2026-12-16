@@ -929,41 +929,44 @@ const updateOnlineLocation = asyncHandler(async (req, res) => {
     const isAdmin = req.user?.isAdmin === true || req.fullUser?.isAdmin === true;
     const isOwner = req.user?.id?.toString() === targetId?.toString();
 
-    const user = await User.findById(targetId);
-    if (!user) {
-        return sanitizeErrorResponse(res, false, true);
-    }
-
     if (!isOwner && !isAdmin) {
         return sanitizeErrorResponse(res, true, true);
     }
 
-    user.lastLocation = {
-        lat: Number(lat),
-        lng: Number(lng),
-        updatedAt: new Date()
-    };
-    // إذا كان المندوب يرسل إحداثياته الحية، نتأكد من تفعيل وضع الاستقبال له تلقائياً
-    if (!user.isAvailable) {
-        user.isAvailable = true;
+    const latNum = Number(lat);
+    const lngNum = Number(lng);
+    if (!Number.isFinite(latNum) || !Number.isFinite(lngNum) ||
+        Math.abs(latNum) > 90 || Math.abs(lngNum) > 180) {
+        return res.status(400).json({ message: 'Invalid lat/lng' });
     }
 
-    await user.save();
+    const lastLocation = { lat: latNum, lng: lngNum, updatedAt: new Date() };
+
+    // ⚡ كتابة ذرية واحدة بدل findById (المستند كامل) + save (validation + كتابة كاملة).
+    // هذا الـ endpoint بيتنادى بشكل دوري من كل مندوب أونلاين.
+    // إذا كان المندوب يرسل إحداثياته الحية، نتأكد من تفعيل وضع الاستقبال له تلقائياً
+    const result = await User.updateOne(
+        { _id: targetId },
+        { $set: { lastLocation, isAvailable: true } }
+    );
+    if (!result.matchedCount) {
+        return sanitizeErrorResponse(res, false, true);
+    }
 
     // Update Redis tracking if available
     try {
         const { setDriverLocation } = require('../redis/trackingRedis');
-        await setDriverLocation(user._id.toString(), {
-            lat: Number(lat),
-            lng: Number(lng),
+        await setDriverLocation(targetId.toString(), {
+            lat: latNum,
+            lng: lngNum,
             timestamp: Date.now()
         });
     } catch (_) {}
 
     return res.status(200).json({
         message: 'Location updated',
-        isAvailable: user.isAvailable,
-        lastLocation: user.lastLocation
+        isAvailable: true,
+        lastLocation
     });
 });
 
