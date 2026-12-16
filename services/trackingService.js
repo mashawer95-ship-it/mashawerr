@@ -50,6 +50,25 @@ const logger = require('../utils/logger');
 /** Minimum movement in metres before we broadcast an update. */
 const MIN_MOVE_METERS = Number(process.env.MIN_MOVE_METERS) || 15;
 
+/** Heading change (degrees) that forces a broadcast even without movement. */
+const HEADING_BROADCAST_DEG = Number(process.env.HEADING_BROADCAST_DEG) || 20;
+
+/** Mongo lastLocation persistence policy (per driver, per instance). */
+const LAST_LOC_PERSIST_MS = Number(process.env.LAST_LOC_PERSIST_MS) || 30000;
+const LAST_LOC_PERSIST_M  = Number(process.env.LAST_LOC_PERSIST_M)  || 50;
+const _lastPersisted = new Map(); // driverId -> { lat, lng, ms }
+
+function shouldPersistLastLocation(driverId, loc, now) {
+    const prev = _lastPersisted.get(driverId);
+    if (prev &&
+        (now - prev.ms) < LAST_LOC_PERSIST_MS &&
+        haversineDistance({ lat: prev.lat, lng: prev.lng }, { lat: loc.lat, lng: loc.lng }) < LAST_LOC_PERSIST_M) {
+        return false;
+    }
+    _lastPersisted.set(driverId, { lat: loc.lat, lng: loc.lng, ms: now });
+    return true;
+}
+
 /** Debounce delay for Redis location writes (ms). */
 const REDIS_WRITE_DEBOUNCE_MS = Number(process.env.REDIS_WRITE_DEBOUNCE_MS) || 1500;
 
@@ -109,6 +128,7 @@ async function onDriverDisconnected(socket, nsp, reason) {
 
     await setDriverOffline(driverId);
     clearDriverThrottleState(driverId);
+    _lastPersisted.delete(driverId);
 
     // Notify customers in the trip room that driver disconnected
     const tripId = await getDriverTrip(driverId);
@@ -201,8 +221,13 @@ async function processLocationUpdate(socket, nsp, payload) {
             { lat: newLoc.lat, lng: newLoc.lng }
         );
 
-        // Broadcast if moved >= 2m or if it's been more than 4s since last recorded timestamp
-        if (moved < 2 && (now - (prevLoc.timestamp || 0)) < 4000) {
+        // Broadcast if moved >= 2m, or the vehicle turned noticeably (so the
+        // customer's marker follows the rep's arrow even at low speed), or 4s passed.
+        const headingDelta = (prevLoc.heading != null && newLoc.heading != null)
+            ? Math.abs(((newLoc.heading - prevLoc.heading + 540) % 360) - 180)
+            : 0;
+        if (moved < 2 && headingDelta < HEADING_BROADCAST_DEG &&
+            (now - (prevLoc.timestamp || 0)) < 4000) {
             shouldBroadcast = false;
         }
     }
@@ -213,14 +238,21 @@ async function processLocationUpdate(socket, nsp, payload) {
         setDriverOnline(driverId);
     }, REDIS_WRITE_DEBOUNCE_MS);
 
-    try {
-        const { User } = require('../middlewares/User');
-        User.findByIdAndUpdate(driverId, {
-            'lastLocation.lat': newLoc.lat,
-            'lastLocation.lng': newLoc.lng,
-            'lastLocation.updatedAt': new Date(),
-        }).exec().catch(() => {});
-    } catch (_) {}
+    // Mongo lastLocation is only for "nearby reps" / admin views — Redis is the
+    // live source. Writing it on every GPS ping (≈1/s per rep) is pure DB load,
+    // so persist at most every 30s or after 50m of movement.
+    if (shouldPersistLastLocation(driverId, newLoc, now)) {
+        try {
+            const { User } = require('../middlewares/User');
+            User.updateOne({ _id: driverId }, {
+                $set: {
+                    'lastLocation.lat': newLoc.lat,
+                    'lastLocation.lng': newLoc.lng,
+                    'lastLocation.updatedAt': new Date(now),
+                },
+            }).exec().catch(() => {});
+        } catch (_) {}
+    }
 
     // ── Step 4: Throttle check ────────────────────────────────────────────────
     if (!shouldBroadcast || isThrottled(driverId)) {
@@ -274,7 +306,10 @@ async function processLocationUpdate(socket, nsp, payload) {
         longitude: newLoc.lng,
         heading: newLoc.heading,
         speed: newLoc.speed || 0,
-        timestamp: newLoc.timestamp
+        timestamp: newLoc.timestamp,
+        // monotonic per-broadcast marker: lets clients tell a live push from a join snapshot
+        sequence: now,
+        live: true
     };
 
     // Emit to all customers in this trip's rooms cleanly without duplicate emissions

@@ -49,23 +49,29 @@ function markBroadcast(driverId) {
 }
 
 /**
- * Debounce a function call per driver key.
- * Only the last call within `delayMs` will execute.
+ * Coalesce calls per driver key: at most one execution per `delayMs`, always
+ * with the LATEST fn (trailing throttle with guaranteed max wait).
+ *
+ * A plain trailing debounce starves under a steady stream: a moving driver
+ * reports every ~1s (< delayMs), so the timer was reset forever and the latest
+ * location never reached Redis while the driver was moving.
  *
  * @param {string} driverId
- * @param {Function} fn - function to debounce
+ * @param {Function} fn - latest work to run
  * @param {number} [delayMs=1000]
  */
 function debouncePerDriver(driverId, fn, delayMs = 1000) {
-    const existing = debounceTimers.get(driverId);
-    if (existing) clearTimeout(existing);
-
-    const timer = setTimeout(() => {
+    const pending = debounceTimers.get(driverId);
+    if (pending) {
+        pending.fn = fn; // keep the timer — just swap in the newest payload
+        return;
+    }
+    const entry = { fn, timer: null };
+    entry.timer = setTimeout(() => {
         debounceTimers.delete(driverId);
-        fn();
+        try { entry.fn(); } catch (_) { /* caller handles its own errors */ }
     }, delayMs);
-
-    debounceTimers.set(driverId, timer);
+    debounceTimers.set(driverId, entry);
 }
 
 /**
@@ -77,9 +83,9 @@ function debouncePerDriver(driverId, fn, delayMs = 1000) {
 function clearDriverThrottleState(driverId) {
     lastBroadcastAt.delete(driverId);
 
-    const timer = debounceTimers.get(driverId);
-    if (timer) {
-        clearTimeout(timer);
+    const pending = debounceTimers.get(driverId);
+    if (pending) {
+        clearTimeout(pending.timer);
         debounceTimers.delete(driverId);
     }
 }
