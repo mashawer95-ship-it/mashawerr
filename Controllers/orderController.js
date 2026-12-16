@@ -1576,6 +1576,53 @@ const createOrder = asyncHandler(async (req, res) => {
  * @route GET /api/orders/:id/route
  * @access Private (Client, Representative, or Admin)
  */
+// ── Route-to-completed-stop guard ───────────────────────────────────────────
+// A live route is only valid while its destination is a stop that is still
+// ahead. After pickup the old "to pickup" leg can survive in some cache layer
+// for a moment (or be re-broadcast) — serving it makes the customer's map stick
+// on the pickup route. Pure CPU on already-loaded fields: no extra DB/Google call.
+const _STOP_MATCH_M = 60;
+function _stopCoords(o, prefix) {
+    if (!o) return null;
+    const arr = Array.isArray(o.latLng) ? o.latLng : null; // Flutter LatLng.toJson() → [lat, lng]
+    const lat = o[`${prefix}Latitude`] ?? o.lat ?? o.latitude ?? (arr ? arr[0] : (o.latLng?.lat ?? o.latLng?.latitude));
+    const lng = o[`${prefix}Longitude`] ?? o.lng ?? o.longitude ?? (arr ? arr[1] : (o.latLng?.lng ?? o.latLng?.longitude));
+    const pLat = parseFloat(lat);
+    const pLng = parseFloat(lng);
+    if (isNaN(pLat) || isNaN(pLng) || Math.abs(pLat) < 1 || Math.abs(pLng) < 1) return null;
+    return { lat: pLat, lng: pLng };
+}
+function _distM(a, b) {
+    const R = 6371000;
+    const toRad = (d) => (d * Math.PI) / 180;
+    const dLat = toRad(b.lat - a.lat);
+    const dLng = toRad(b.lng - a.lng);
+    const h = Math.sin(dLat / 2) ** 2 +
+        Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * Math.sin(dLng / 2) ** 2;
+    return 2 * R * Math.asin(Math.sqrt(h));
+}
+function isRouteToCompletedStop(order, destination) {
+    const dest = destination && _stopCoords(destination, 'x');
+    if (!order || !dest) return false;
+    const done = [];
+    const ahead = [];
+    for (const t of (Array.isArray(order.tasks) ? order.tasks : [])) {
+        const pickedUp = t.isPickedUp === true || ['picked_up', 'completed', 'delivered'].includes(String(t.taskStatus || t.status || ''));
+        const delivered = ['completed', 'delivered'].includes(String(t.taskStatus || t.status || '')) || t.isDelivered === true;
+        const from = _stopCoords(t, 'from') || _stopCoords(t.pickupLocation, 'x');
+        const to = _stopCoords(t, 'to') || _stopCoords(t.deliveryLocation, 'x');
+        if (from) (pickedUp ? done : ahead).push(from);
+        if (to) (delivered ? done : ahead).push(to);
+    }
+    for (const l of (Array.isArray(order.allLocationsInOrder) ? order.allLocationsInOrder : [])) {
+        const c = _stopCoords(l, 'x');
+        if (c) ((l.isCompleted === true || l.completed === true) ? done : ahead).push(c);
+    }
+    if (done.length === 0) return false;
+    const near = (pts) => pts.some((p) => _distM(p, dest) <= _STOP_MATCH_M);
+    return near(done) && !near(ahead);
+}
+
 const getOrderRoute = asyncHandler(async (req, res) => {
     const rawInput = req.params.id;
     const idInfo = await resolveOrderIds(rawInput);
@@ -1589,12 +1636,12 @@ const getOrderRoute = asyncHandler(async (req, res) => {
     let order = null;
     if (idInfo.numericId) {
         order = await Order.findOne({ orderId: Number(idInfo.numericId) })
-            .select('clientId representativeId routeSnapshot routeStatus status')
+            .select('clientId representativeId routeSnapshot routeStatus status tasks allLocationsInOrder')
             .lean();
     }
     if (!order && idInfo.mongoId) {
         order = await Order.findById(idInfo.mongoId)
-            .select('clientId representativeId routeSnapshot routeStatus status')
+            .select('clientId representativeId routeSnapshot routeStatus status tasks allLocationsInOrder')
             .lean();
     }
     if (!order) {
@@ -1657,6 +1704,11 @@ const getOrderRoute = asyncHandler(async (req, res) => {
             if (activeRouteRaw) {
                 const active = typeof activeRouteRaw === 'string' ? JSON.parse(activeRouteRaw) : activeRouteRaw;
                 const poly = active?.encodedPolyline || active?.polyline;
+                if (active && poly && isRouteToCompletedStop(order, active.destination)) {
+                    // Stale leg to a stop that is already done — drop it so nobody gets it again.
+                    redisDel(`active_route:${tid}`, `trip:${tid}:snapshot`).catch(() => {});
+                    continue;
+                }
                 if (active && poly) {
                     return res.status(200).json({
                         schemaVersion: 1,
@@ -1678,7 +1730,8 @@ const getOrderRoute = asyncHandler(async (req, res) => {
                 $or: [{ _id: tid }, { orderId: tid }],
                 status: { $nin: ['released', 'cancelled', 'ended', 'completed'] }
             }).lean();
-            if (activeTrip && activeTrip.encodedPolyline) {
+            if (activeTrip && activeTrip.encodedPolyline &&
+                !isRouteToCompletedStop(order, activeTrip.destination)) {
                 return res.status(200).json({
                     schemaVersion: 1,
                     encodedPolyline: activeTrip.encodedPolyline,

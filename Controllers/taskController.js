@@ -20,15 +20,45 @@ async function purgeOrderTripCaches(orderId) {
         const idInfo = await resolveOrderIds(orderId);
         const allIds = idInfo.allIds.length > 0 ? idInfo.allIds : [String(orderId).trim()];
         const redis = getRedisClient();
-        await Promise.all(allIds.map(async (id) => {
-            await redisDel(`active_route:${id}`);
-            if (redis) {
-                const keys = await redis.keys(`trip:start:${id}:*`);
-                if (keys && keys.length > 0) {
-                    await Promise.all(keys.map(k => redisDel(k)));
-                }
-            }
-        }));
+
+        // 1) Every cached copy of the route to the stop that was JUST completed.
+        //    Missing `trip:<id>:snapshot` / `trip:<id>` here made GET /orders/:id/route
+        //    keep serving the old pickup route to the customer after pickup, and let
+        //    processLocationUpdate reroute the rep back toward the completed stop.
+        await Promise.all(allIds.map((id) => redisDel(
+            `active_route:${id}`,
+            `trip:${id}:snapshot`,
+            `trip:${id}`,
+        )));
+
+        // 2) Mongo Trip keeps the old polyline as the last-resort fallback of
+        //    GET /route. Drop only the geometry (status/history untouched): until the
+        //    rep's next /trip/start (sent right after this call) writes the new leg,
+        //    customers get `pendingDriverRoute` and wait for the socket broadcast
+        //    instead of being handed a route to a stop that is already done.
+        try {
+            const { Trip } = require('../models/Trip');
+            await Trip.updateMany(
+                { _id: { $in: allIds.map(String) } },
+                { $set: { encodedPolyline: '', legs: [], routeToken: null } },
+            );
+        } catch (e) {
+            logger.warn(`[TaskController] purge Trip geometry failed: ${e.message}`);
+        }
+
+        // 3) Start-trip locks. SCAN (non-blocking, cursor based) — never KEYS,
+        //    which walks the whole keyspace and blocks Redis for every client.
+        if (redis && typeof redis.scanStream === 'function') {
+            await Promise.all(allIds.map((id) => new Promise((resolve) => {
+                const stream = redis.scanStream({ match: `trip:start:${id}:*`, count: 100 });
+                const pending = [];
+                stream.on('data', (keys) => {
+                    if (keys && keys.length) pending.push(redisDel(...keys).catch(() => {}));
+                });
+                stream.on('end', () => Promise.all(pending).then(resolve, resolve));
+                stream.on('error', () => resolve());
+            })));
+        }
     } catch (e) {
         logger.warn(`[TaskController] purgeOrderTripCaches error: ${e.message}`);
     }
