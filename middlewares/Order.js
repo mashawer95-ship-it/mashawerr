@@ -488,7 +488,40 @@ function validateCreateOrder(object) {
             'array.min': 'At least one task is required',
         }),
     });
-    return schema.validate(object, { abortEarly: false, allowUnknown: true });
+    const result = schema.validate(object, { abortEarly: false, allowUnknown: true });
+    if (!result.error && result.value) normalizePurchaseTotals(result.value);
+    return result;
+}
+
+/**
+ * طلبات الشراء المتعددة: كل مهمة ليها مبلغ منتجات خاص بيها. مصدر الحقيقة الوحيد
+ * لمبلغ الشراء على مستوى الطلب = مجموع المهام (مش أول مهمة بس) — عشان الإجمالي
+ * اللي بيدفعه العميل وبيحصّله المندوب يبقى صح. لو مفيش مبالغ على المهام نسيب
+ * قيمة الطلب زي ما هي (طلب قديم / مهمة واحدة).
+ */
+function normalizePurchaseTotals(value) {
+    const tasks = Array.isArray(value.tasks) ? value.tasks : [];
+    let sum = 0;
+    let anyTaskWillPay = false;
+    const details = [];
+    for (const t of tasks) {
+        if (!t || typeof t !== 'object') continue;
+        const amt = Number(t.representativePaymentAmount);
+        if (Number.isFinite(amt) && amt > 0) sum += amt;
+        if (t.representativeWillPay === true) anyTaskWillPay = true;
+        const d = typeof t.purchaseDetails === 'string' ? t.purchaseDetails.trim() : '';
+        if (d && !details.includes(d)) details.push(d);
+    }
+    if (sum > 0) {
+        value.representativePaymentAmount = Math.round(sum * 100) / 100;
+        if (anyTaskWillPay) value.representativeWillPay = true;
+    }
+    if (details.length > 1) {
+        value.purchaseDetails = details.join('\n');
+    } else if (details.length === 1 && !(value.purchaseDetails || '').trim()) {
+        value.purchaseDetails = details[0];
+    }
+    return value;
 }
 
 function validateCancelOrder(object) {

@@ -356,6 +356,14 @@ function formatOrder(req, order, commissionCfg, repUser = null) {
         };
     });
 
+    // مبلغ المنتجات = مجموع المهام (طلبات الشراء المتعددة اتخزنت قبل كده بمبلغ أول مهمة بس)
+    const tasksPurchaseSum = tasksWithIds.reduce((acc, t) => {
+        const v = Number(t && t.representativePaymentAmount);
+        return acc + (Number.isFinite(v) && v > 0 ? v : 0);
+    }, 0);
+    const effectivePurchaseAmount = tasksPurchaseSum > 0
+        ? Math.round(tasksPurchaseSum * 100) / 100
+        : (order.representativePaymentAmount || 0);
     const anyOrAllTasksPickedUp = tasksWithIds.length > 0 && tasksWithIds.every(t => t.isPickedUp);
     const orderIsPickedUp = Boolean(order.isPickedUp || anyOrAllTasksPickedUp || order.pickedUpAt || status === 'delivering' || status === 'delivered' || status === 'completed');
     const orderIsDelivered = Boolean(order.isDelivered || (tasksWithIds.length > 0 && tasksWithIds.every(t => t.isDelivered)) || order.deliveredAt || status === 'delivered' || status === 'completed');
@@ -416,7 +424,7 @@ function formatOrder(req, order, commissionCfg, repUser = null) {
         paymentMethod: order.paymentMethod || (tasksWithIds[0] ? tasksWithIds[0].paymentMethod : null) || 'cash',
         paymentStatus: order.paymentStatus || 'unpaid',
         representativeWillPay: Boolean(order.representativeWillPay),
-        representativePaymentAmount: order.representativePaymentAmount || 0,
+        representativePaymentAmount: effectivePurchaseAmount,
         purchaseDetails: order.purchaseDetails || null,
         isBusinessOrder: false,
         isStoreOrder: false,
