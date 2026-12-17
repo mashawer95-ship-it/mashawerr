@@ -56,6 +56,7 @@ const logger = require('../utils/logger');
 
 /** Heartbeat interval: server pings all connected sockets every 30s */
 const HEARTBEAT_INTERVAL_MS = 30000;
+const ROUTE_RESYNC_MIN_INTERVAL_MS = 4000;
 
 /**
  * Register the /tracking namespace and all event handlers.
@@ -122,6 +123,11 @@ function registerTrackingSocket(io) {
                 return;
             }
             try {
+                // 🛡️ العميل كمان بيبعت joinTrip (توافق قديم) — من غير الفحص ده السيرفر
+                // كان بيسجّل العميل "مندوب أونلاين" على الرحلة ويبث driverConnected
+                // ونسخة مسار للغرفة كلها. المندوب المعيّن بس هو اللي يدخل كـ driver.
+                const { isCallerAssignedToTrip } = require('../utils/tripAssignmentGuard');
+                if (!(await isCallerAssignedToTrip(user.id, tripId))) return;
                 await driverJoinTrip(socket, tripId);
             } catch (err) {
                 logger.error(`[Tracking] joinTrip error for driver ${user.id}:`, err.message);
@@ -274,6 +280,8 @@ function registerTrackingSocket(io) {
                 return;
             }
             if (role === 'driver') {
+                const { isCallerAssignedToTrip } = require('../utils/tripAssignmentGuard');
+                if (!(await isCallerAssignedToTrip(user.id, tripId))) return;
                 return await driverJoinTrip(socket, tripId);
             }
             try {
@@ -296,6 +304,23 @@ function registerTrackingSocket(io) {
 
         socket.on('subscribeToTrip', handleSubscribeToTrip);
         socket.on('join_trip', handleSubscribeToTrip); // Alias for Flutter Client
+
+        /**
+         * Customer: route self-heal. العميل اكتشف إن المسار المرسوم مش مطابق لمكان
+         * المندوب (اتقطع/اتلخبط/مش موجود) → نرجّعله آخر مسار للمندوب + آخر موقع
+         * من Redis للسوكيت ده بس. مفيش أي نداء Google هنا — المسار ده هو نفس مسار
+         * المندوب اللي اتحسب مرة واحدة ويتجدد بس لما المندوب نفسه ينحرف.
+         * Rate-limit لكل سوكيت عشان مفيش عميل يقدر يضغط السيرفر.
+         *
+         * Payload: { tripId: string, driverId?: string }
+         */
+        socket.on('requestRouteSnapshot', async ({ tripId, driverId } = {}) => {
+            if (!tripId) return;
+            const now = Date.now();
+            if (now - (socket.data.lastRouteResyncMs || 0) < ROUTE_RESYNC_MIN_INTERVAL_MS) return;
+            socket.data.lastRouteResyncMs = now;
+            await handleSubscribeToTrip({ tripId, driverId, role: 'customer' });
+        });
 
         /**
          * Phase 2.3: Client ACK Listener
